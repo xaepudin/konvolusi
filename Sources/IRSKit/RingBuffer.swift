@@ -21,6 +21,40 @@ public final class AtomicLevel: @unchecked Sendable {
     }
 }
 
+/// Lock-free 64-bit integer counter safe for real-time audio threads.
+/// Unlike Float32-based counters, this never loses precision over long sessions.
+public final class AtomicCounter: @unchecked Sendable {
+    private let storage: Atomic<Int64>
+
+    public init(_ initial: Int64 = 0) {
+        storage = Atomic<Int64>(initial)
+    }
+
+    public func load() -> Int64 {
+        storage.load(ordering: .relaxed)
+    }
+
+    public func store(_ value: Int64) {
+        storage.store(value, ordering: .relaxed)
+    }
+
+    @discardableResult
+    public func add(_ delta: Int64) -> Int64 {
+        storage.wrappingAdd(delta, ordering: .relaxed).newValue
+    }
+
+    public func storeMaximum(_ value: Int64) {
+        var current = load()
+        while value > current {
+            let (exchanged, original) = storage.compareExchange(expected: current,
+                                                                desired: value,
+                                                                ordering: .relaxed)
+            if exchanged { return }
+            current = original
+        }
+    }
+}
+
 /// Lock-free single-producer / single-consumer stereo ring buffer.
 ///
 /// One thread (the capture callback) writes, one thread (the output render
@@ -34,8 +68,8 @@ public final class AudioRingBuffer: @unchecked Sendable {
     private let writeIndex = Atomic<Int>(0)
     private let readIndex = Atomic<Int>(0)
 
-    public let droppedFrames = AtomicLevel(0)
-    public let missingFrames = AtomicLevel(0)
+    public let droppedFrames = AtomicCounter(0)
+    public let missingFrames = AtomicCounter(0)
 
     public init(capacity: Int) {
         var size = 64
@@ -55,7 +89,7 @@ public final class AudioRingBuffer: @unchecked Sendable {
 
     /// Frames currently available to read.
     public var fill: Int {
-        writeIndex.load(ordering: .acquiring) - readIndex.load(ordering: .acquiring)
+        max(0, writeIndex.load(ordering: .acquiring) - readIndex.load(ordering: .acquiring))
     }
 
     /// Producer side. Returns the number of frames actually stored.
@@ -68,15 +102,25 @@ public final class AudioRingBuffer: @unchecked Sendable {
         let read = readIndex.load(ordering: .acquiring)
         let free = capacity - (write - read)
         let accepted = min(count, max(0, free))
-        for frame in 0..<accepted {
-            let index = (write + frame) & mask
-            left[index] = sourceLeft[frame]
-            right[index] = sourceRight[frame]
+
+        if accepted > 0 {
+            let start = write & mask
+            let firstPart = min(accepted, capacity - start)
+            let bytesFirst = firstPart * MemoryLayout<Float>.size
+            memcpy(left + start, sourceLeft, bytesFirst)
+            memcpy(right + start, sourceRight, bytesFirst)
+
+            let secondPart = accepted - firstPart
+            if secondPart > 0 {
+                let bytesSecond = secondPart * MemoryLayout<Float>.size
+                memcpy(left, sourceLeft + firstPart, bytesSecond)
+                memcpy(right, sourceRight + firstPart, bytesSecond)
+            }
+            writeIndex.store(write + accepted, ordering: .releasing)
         }
-        writeIndex.store(write + accepted, ordering: .releasing)
+
         if accepted < count {
-            let total = droppedFrames.load() + Float(count - accepted)
-            droppedFrames.store(total)
+            droppedFrames.add(Int64(count - accepted))
         }
         return accepted
     }
@@ -92,15 +136,25 @@ public final class AudioRingBuffer: @unchecked Sendable {
         let write = writeIndex.load(ordering: .acquiring)
         let available = write - read
         let taken = min(count, max(0, available))
-        for frame in 0..<taken {
-            let index = (read + frame) & mask
-            destinationLeft[frame] = left[index]
-            destinationRight[frame] = right[index]
+
+        if taken > 0 {
+            let start = read & mask
+            let firstPart = min(taken, capacity - start)
+            let bytesFirst = firstPart * MemoryLayout<Float>.size
+            memcpy(destinationLeft, left + start, bytesFirst)
+            memcpy(destinationRight, right + start, bytesFirst)
+
+            let secondPart = taken - firstPart
+            if secondPart > 0 {
+                let bytesSecond = secondPart * MemoryLayout<Float>.size
+                memcpy(destinationLeft + firstPart, left, bytesSecond)
+                memcpy(destinationRight + firstPart, right, bytesSecond)
+            }
+            readIndex.store(read + taken, ordering: .releasing)
         }
-        readIndex.store(read + taken, ordering: .releasing)
+
         if taken < count {
-            let total = missingFrames.load() + Float(count - taken)
-            missingFrames.store(total)
+            missingFrames.add(Int64(count - taken))
         }
         return taken
     }

@@ -1,43 +1,81 @@
 import AppKit
-import Combine
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// The conventional window offered alongside the menu bar panel. It exists so
-/// users can find Konvolusi from the Dock/Spotlight (when enabled), browse a
-/// library, read diagnostics, and reach Settings without hunting for a menu bar
-/// icon.
+/// Unified macOS studio window: searchable IR library sidebar on the left,
+/// live acoustic impulse scope + precision mix console + stereo meters on the
+/// right, unified toolbar, drag-and-drop import, and live engine status bar.
 struct MainWindowView: View {
-    var model: AppModel
+    @Bindable var model: AppModel
     var meters: MeterStore
     var status: StatusStore
     var suppressWelcome = false
 
     @AppStorage(PreferenceKey.hasCompletedOnboarding) private var hasCompletedOnboarding = false
-    @AppStorage("MainTab") private var tabRaw = MainTab.control.rawValue
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var searchText = ""
+    @State private var activeFilter: LibraryFilter = .all
     @State private var showWelcome = false
     @State private var isSurfaceVisible = false
-
-    private var selectedTab: MainTab {
-        MainTab(rawValue: tabRaw) ?? .control
-    }
-
-    private var tabSelection: Binding<MainTab> {
-        Binding(
-            get: { selectedTab },
-            set: { tabRaw = $0.rawValue }
-        )
-    }
+    @State private var isDropTargeted = false
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-                .frame(width: 190)
-            Divider()
-            detail
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            LibrarySidebarView(
+                model: model,
+                searchText: $searchText,
+                activeFilter: $activeFilter
+            )
+            .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
+        } detail: {
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        alertBanner
+
+                        ImpulseScopeView(
+                            item: model.selectedItem,
+                            envelope: model.activeEnvelope,
+                            wet: model.wet,
+                            isRunning: status.isRunning,
+                            isBypassed: status.isBypassed,
+                            isFavorite: model.selectedItem.map { model.isFavorite($0) } ?? false,
+                            latencyMs: model.diagnostics.latencyMs,
+                            onToggleFavorite: {
+                                if let item = model.selectedItem {
+                                    model.toggleFavorite(item)
+                                }
+                            },
+                            onApplySuggestedMix: model.applySuggestedMix
+                        )
+
+                        studioDeck
+                    }
+                    .padding(20)
+                    .frame(maxWidth: 920)
+                    .frame(maxWidth: .infinity)
+                }
+
+                Divider()
+
+                bottomStatusBar
+            }
+            .background(Color(nsColor: .windowBackgroundColor))
         }
-        .background(Color(nsColor: .windowBackgroundColor))
-        .frame(minWidth: 980, minHeight: 640)
+        .navigationSplitViewStyle(.balanced)
+        .searchable(text: $searchText, placement: .sidebar, prompt: "Filter impulse responses")
+        .toolbar {
+            toolbarContent
+        }
+        .frame(minWidth: 820, minHeight: 560)
+        .overlay {
+            if isDropTargeted {
+                dropOverlay
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleFileDrop(providers)
+        }
         .onAppear {
             if !isSurfaceVisible {
                 isSurfaceVisible = true
@@ -60,293 +98,265 @@ struct MainWindowView: View {
             if !showing { focusMainWindow() }
         }
         .onDisappear {
-            if isSurfaceVisible {
-                isSurfaceVisible = false
-                DockVisibility.hideAfterWindow()
-                model.uiDisappeared()
-            }
+            markSurfaceHidden()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
             guard isSurfaceVisible,
                   let window = notification.object as? NSWindow,
-                  window.title == "Konvolusi" else { return }
-            isSurfaceVisible = false
-            DockVisibility.hideAfterWindow()
-            model.uiDisappeared()
+                  window.identifier?.rawValue.contains("main") == true || window.title == "Konvolusi" else {
+                return
+            }
+            markSurfaceHidden()
         }
         .sheet(isPresented: $showWelcome) {
             OnboardingView(model: model)
         }
+        .sheet(isPresented: $model.isDiagnosticsPresented) {
+            DiagnosticsSheetView(model: model)
+        }
     }
 
-    private var sidebar: some View {
-        // Plain rows, no Section header: macOS renders sidebar sections with a
-        // collapsible disclosure control, and a header would compete with the
-        // window title. The title bar already identifies the app.
-        List(selection: tabSelection) {
-            Label("Control", systemImage: "slider.horizontal.3")
-                .tag(MainTab.control)
-            Label("Library", systemImage: "waveform")
-                .tag(MainTab.library)
-            Label("Diagnostics", systemImage: "stethoscope")
-                .tag(MainTab.diagnostics)
-            Label("Settings", systemImage: "gearshape")
-                .tag(MainTab.settings)
-            Label("About", systemImage: "info.circle")
-                .tag(MainTab.about)
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                model.toggleBypass()
+            } label: {
+                Label(status.isBypassed ? "Bypassed" : "Bypass", systemImage: "arrow.uturn.forward")
+            }
+            .tint(status.isBypassed ? .orange : nil)
+            .help("Toggle instant A/B bypass without unloading the impulse response (⌘B)")
+
+            Button {
+                model.toggleRunning()
+            } label: {
+                Label(
+                    status.isRunning ? "Stop" : (status.isStarting ? "Starting…" : "Start"),
+                    systemImage: status.isRunning ? "stop.fill" : "play.fill"
+                )
+            }
+            .tint(status.isRunning ? .red : .accentColor)
+            .help(status.isRunning
+                ? "Stop audio processing and restore normal system output (⌘↩)"
+                : "Start real-time system audio convolution (⌘↩)")
+
+            Button(action: model.addImpulseResponseFiles) {
+                Label("Add IR", systemImage: "plus")
+            }
+            .help("Import .irs, WAV, AIFF, CAF, FLAC, or M4A files into your library (⌘I)")
         }
-        .listStyle(.sidebar)
-        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var studioDeck: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 16) {
+                MixConsoleView(model: model)
+                    .studioPanel(padding: 16)
+                    .frame(maxWidth: .infinity)
+
+                VStack(spacing: 14) {
+                    StereoMeterView(meters: meters)
+                        .studioPanel(padding: 16)
+
+                    processingOptionsCard
+                }
+                .frame(width: 288)
+            }
+
+            VStack(spacing: 14) {
+                MixConsoleView(model: model)
+                    .studioPanel(padding: 16)
+                StereoMeterView(meters: meters)
+                    .studioPanel(padding: 16)
+                processingOptionsCard
+            }
+        }
+    }
+
+    private var processingOptionsCard: some View {
+        Toggle(isOn: $model.normalize) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Normalize loudness")
+                    .font(.subheadline.weight(.medium))
+                Text("Match level across responses")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .studioPanel(padding: 14)
+        .help("Scales each impulse response by its total energy so switching spaces does not jump in volume.")
+    }
+
+    @ViewBuilder
+    private var alertBanner: some View {
+        if let error = model.errorMessage ?? model.hintMessage {
+            let isError = model.errorMessage != nil
+            let tint: Color = isError ? .red : .orange
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: isError ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                    .font(.title3)
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isError ? "Audio Engine Needs Attention" : "Check System Audio Permission")
+                        .font(.subheadline.weight(.semibold))
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                Button("Privacy Settings…", action: model.openPrivacySettings)
+                    .controlSize(.small)
+                if !status.isRunning {
+                    Button("Retry", action: model.toggleRunning)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+            }
+            .padding(14)
+            .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(tint.opacity(0.25), lineWidth: 1)
+            )
+        }
+    }
+
+    private var bottomStatusBar: some View {
+        let snap = model.diagnostics
+        return HStack(spacing: 10) {
+            Circle()
+                .fill(statusDotColor)
+                .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+
+            Text(statusSummaryText(snap))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 12)
+
+            if status.isRunning && !snap.isHealthy {
+                Label("Dropouts detected", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.orange)
+            }
+
+            Button {
+                model.isDiagnosticsPresented = true
+            } label: {
+                Label("Diagnostics", systemImage: "waveform.path.ecg")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .help("Inspect live buffer health, latency, and logs (⌘D)")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .background(.bar)
+    }
+
+    private var statusDotColor: Color {
+        switch status.engineState {
+        case .running:
+            return status.isBypassed ? .orange : KonvolusiTheme.meterLow
+        case .starting:
+            return .yellow
+        case .stopped:
+            return .secondary
+        case .failed:
+            return .red
+        }
+    }
+
+    private func statusSummaryText(_ snap: EngineDiagnosticsSnapshot) -> String {
+        switch status.engineState {
+        case .running:
+            let rate = AudioFormatting.formattedSampleRate(snap.sampleRate)
+            let latency = String(format: "≈ %.0f ms", snap.latencyMs)
+            let statePrefix = status.isBypassed ? "Bypassed" : "Active"
+            return "\(statePrefix) · \(rate) · \(snap.deviceName) · \(latency)"
+        case .starting:
+            return "Starting audio tap…"
+        case .stopped:
+            return "Engine stopped — press Start or ⌘↩ to process system audio"
+        case .failed:
+            return snap.isWaitingForPermission
+                ? "Waiting for System Audio Recording permission"
+                : "Audio engine stopped with error"
+        }
+    }
+
+    private var dropOverlay: some View {
+        ZStack {
+            Color.accentColor.opacity(0.12)
+            VStack(spacing: 10) {
+                Image(systemName: "waveform.badge.plus")
+                    .font(.system(size: 36, weight: .medium))
+                    .foregroundStyle(.tint)
+                Text("Drop to Import Impulse Responses")
+                    .font(.headline)
+                Text(".irs, WAV, AIFF, CAF, FLAC, or M4A")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(28)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            )
+        }
+        .ignoresSafeArea()
+    }
+
+    private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
+        let group = DispatchGroup()
+        var urls: [URL] = []
+        let lock = NSLock()
+
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            group.enter()
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                defer { group.leave() }
+                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    lock.withLock { urls.append(url) }
+                } else if let url = item as? URL {
+                    lock.withLock { urls.append(url) }
+                }
+            }
+        }
+
+        group.notify(queue: .main) {
+            guard !urls.isEmpty else { return }
+            model.importImpulseResponseFiles(from: urls)
+        }
+        return !providers.isEmpty
+    }
+
+    private func markSurfaceHidden() {
+        guard isSurfaceVisible else { return }
+        isSurfaceVisible = false
+        DockVisibility.hideAfterWindow()
+        model.uiDisappeared()
     }
 
     private func focusMainWindow() {
         DispatchQueue.main.async {
             NSApp.activate(ignoringOtherApps: true)
-            NSApp.windows.first { $0.title == "Konvolusi" }?.makeKeyAndOrderFront(nil)
+            NSApp.windows.first {
+                $0.identifier?.rawValue.contains("main") == true || $0.title == "Konvolusi"
+            }?.makeKeyAndOrderFront(nil)
         }
-    }
-
-    @ViewBuilder private var detail: some View {
-        switch selectedTab {
-        case .control:
-            ScrollView {
-                ConvolverControls(model: model, meters: meters, status: status, compact: false)
-                    .frame(maxWidth: 960, alignment: .leading)
-                    .padding(24)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
-        case .library:
-            LibraryView(model: model)
-        case .diagnostics:
-            DiagnosticsView(model: model)
-        case .settings:
-            SettingsView(model: model)
-                .frame(maxWidth: 720, maxHeight: .infinity)
-                .padding(24)
-                .frame(maxWidth: .infinity)
-        case .about:
-            AboutView()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-}
-
-enum MainTab: String, CaseIterable, Hashable {
-    case control
-    case library
-    case diagnostics
-    case settings
-    case about
-}
-
-struct LibraryView: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Impulse responses")
-                    .font(.title2.bold())
-                Spacer()
-                Button {
-                    model.addImpulseResponseFiles()
-                } label: {
-                    Label("Add IR…", systemImage: "plus")
-                }
-                .buttonStyle(.bordered)
-                Button {
-                    model.removeSelectedImpulseResponse()
-                } label: {
-                    Label("Remove", systemImage: "minus")
-                }
-                .buttonStyle(.bordered)
-                .disabled(!model.canRemoveSelected)
-            }
-
-            Text("Built-in responses are always available. Added IRs are copied into "
-                + "Konvolusi's library and can be removed here.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if model.isPreparingLibrary {
-                ProgressView("Generating built-in responses…")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else if model.items.isEmpty {
-                ContentUnavailableView(
-                    "No impulse responses",
-                    systemImage: "waveform.slash",
-                    description: Text("Use Add IR… to copy a .irs, WAV, AIFF, CAF, FLAC, or M4A file into the library.")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(selection: $model.selectedURL) {
-                    ForEach(model.items) { item in
-                        HStack(spacing: 8) {
-                            Image(systemName: "waveform")
-                                .foregroundStyle(.secondary)
-                                .accessibilityHidden(true)
-                            Text(item.name)
-                            Spacer()
-                            if item.url == model.selectedURL {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.tint)
-                                    .accessibilityLabel("Selected")
-                            }
-                        }
-                        .tag(Optional(item.url))
-                        .accessibilityLabel(item.name)
-                    }
-                }
-                .listStyle(.inset)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .layoutPriority(1)
-                .accessibilityLabel("Impulse response library")
-            }
-
-            HStack {
-                Toggle("Normalize impulse response", isOn: $model.normalize)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .help("Match the loudness of responses with different lengths when you switch.")
-                Spacer()
-                Button("Refresh") { model.refreshLibrary() }
-                    .help("Re-read the folder and pick up new .irs files.")
-                    .accessibilityHint("Re-reads the folder and picks up new .irs files")
-            }
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-}
-
-struct DiagnosticsView: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Diagnostics")
-                    .font(.title2.bold())
-
-                Text("Konvolusi captures system audio, convolves it, and plays the result. "
-                    + "These values update while this window is open.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                GroupBox("Current status") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if model.infoLines.isEmpty {
-                            Text("Engine is stopped.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        ForEach(model.infoLines, id: \.self) { line in
-                            Text(line)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if let error = model.errorMessage {
-                            Text(error)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if let hint = model.hintMessage {
-                            Text(hint)
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                }
-
-                HStack(spacing: 8) {
-                    Button("Open Privacy Settings…") { model.openPrivacySettings() }
-                    Button("Open Log") { model.openLog() }
-                    Button("Show Logs in Finder") { model.revealLogs() }
-                    Button("Copy Report") { model.copyDiagnosticReport() }
-                        .accessibilityHint("Copies status, device, and error information without any audio")
-                }
-
-                GroupBox("Full end-to-end check") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Quit Konvolusi, then run this from Terminal. It creates a real tap, "
-                            + "plays a system sound, and writes a pass/fail report to the log folder.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text("open /Applications/Konvolusi.app --args --diagnose 6")
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                        Text("When running from a source build, use dist/Konvolusi.app instead.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Text("Log: \(AppLog.url.path)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                }
-
-                Text("Audio is processed in memory. The log contains lifecycle messages, "
-                    + "device names, and file paths — never audio.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(24)
-            .frame(maxWidth: 880, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .center)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-struct AboutView: View {
-    private var version: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.1"
-    }
-
-    private var build: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-    }
-
-    var body: some View {
-        VStack(spacing: 12) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .frame(width: 96, height: 96)
-                .accessibilityHidden(true)
-            Text("Konvolusi")
-                .font(.largeTitle.bold())
-            Text("Rediscover the songs you love.")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-            Text("Version \(version) (\(build))")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 16) {
-                Link("Repository", destination: URL(string: "https://github.com/xaepudin/konvolusi")!)
-                Link("GPL-3.0 licence", destination: URL(string: "https://github.com/xaepudin/konvolusi/blob/main/LICENSE")!)
-                Link("CC0 responses", destination: URL(string: "https://github.com/xaepudin/konvolusi/blob/main/LICENSE-IRS")!)
-            }
-            .font(.callout)
-
-            Text("Konvolusi is an independent app. “.irs” describes the impulse response "
-                + "file format.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 460)
-        }
-        .padding(30)
-        .frame(minWidth: 520, minHeight: 380)
     }
 }

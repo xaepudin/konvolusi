@@ -17,18 +17,25 @@ final class AudioEngine: @unchecked Sendable {
         case failed(String)
     }
 
+    static let defaultRingCapacity = 32_768
+
     let processor = IRSProcessor(maxBlockSize: 1024)
-    let inputLevel = AtomicLevel(0)
-    let outputLevel = AtomicLevel(0)
-    /// Incremented by every render callback; watched by the UI's safety net.
-    let renderCallbacks = AtomicLevel(0)
-    /// Frames delivered by the tap, which proves capture is alive even when the
-    /// machine is silent or the output path is not running.
-    let capturedFrames = AtomicLevel(0)
-    /// Largest buffers seen on each side. The real device buffer size is not
-    /// always what the HAL reports up front, so it is measured instead.
-    let maxTapFrames = AtomicLevel(0)
-    let maxRenderFrames = AtomicLevel(0)
+
+    // Stereo RMS levels & output peak (written on audio threads, polled at 20 Hz when UI visible).
+    let inputLevelLeft = AtomicLevel(0)
+    let inputLevelRight = AtomicLevel(0)
+    let outputLevelLeft = AtomicLevel(0)
+    let outputLevelRight = AtomicLevel(0)
+    let outputPeakLeft = AtomicLevel(0)
+    let outputPeakRight = AtomicLevel(0)
+
+    /// 64-bit counters that never lose precision over long sessions.
+    let renderCallbacks = AtomicCounter(0)
+    let capturedFrames = AtomicCounter(0)
+    let maxTapFrames = AtomicCounter(0)
+    let maxRenderFrames = AtomicCounter(0)
+    private let ringFillCounter = AtomicCounter(0)
+    private let driftDropsCounter = AtomicCounter(0)
 
     private(set) var state: State = .stopped
     private(set) var sampleRate: Double = 48_000
@@ -36,21 +43,27 @@ final class AudioEngine: @unchecked Sendable {
     private(set) var captureFormatDescription = "—"
     private(set) var impulseResponseName: String?
     private(set) var impulseResponseError: String?
-
-    /// Diagnostics, refreshed from the UI timer.
-    private(set) var ringFill = 0
-    private(set) var driftDrops = 0
-    /// True once playback has begun. Core Audio idles the hardware when nothing
-    /// is playing, so callbacks can legitimately stop on a silent machine.
+    private(set) var impulseResponseEnvelope: ImpulseEnvelope?
     private(set) var outputStarted = false
-    /// Frames the ring had to fabricate or discard; both should stay at zero.
+
+    var ringFill: Int { Int(ringFillCounter.load()) }
+    var ringCapacity: Int { ring?.capacity ?? Self.defaultRingCapacity }
+    var driftDrops: Int { Int(driftDropsCounter.load()) }
     var missingFrames: Int { Int(ring?.missingFrames.load() ?? 0) }
     var droppedFrames: Int { Int(ring?.droppedFrames.load() ?? 0) }
+
+    var maxInputLevel: Float { max(inputLevelLeft.load(), inputLevelRight.load()) }
+    var maxOutputLevel: Float { max(outputLevelLeft.load(), outputLevelRight.load()) }
+
     var onStateChange: ((State) -> Void)?
+    var onImpulseResponseChange: ((ImpulseEnvelope?, String?, String?) -> Void)?
 
     private var selectedIR: URL?
     var normalizeImpulseResponse = true {
-        didSet { reloadImpulseResponse() }
+        didSet {
+            guard normalizeImpulseResponse != oldValue else { return }
+            reloadImpulseResponse()
+        }
     }
     var impulseResponseURL: URL? {
         get { selectedIR }
@@ -75,17 +88,16 @@ final class AudioEngine: @unchecked Sendable {
     /// Ring occupancy to hold: enough to cover one buffer from each side plus a
     /// little jitter margin, measured from what the devices actually deliver.
     var bufferTargetFrames: Int {
-        let tap = Int(maxTapFrames.load())
-        let render = Int(maxRenderFrames.load())
-        let base = max(tap, 256)
-        let other = render > 0 ? render : base
+        let tapFrames = Int(maxTapFrames.load())
+        let renderFrames = Int(maxRenderFrames.load())
+        let base = max(tapFrames, 256)
+        let other = renderFrames > 0 ? renderFrames : base
         return base + other
     }
+
     private var generation = 0
+    private var loadGeneration = 0
     private var driftCounter = 0
-    /// Setup runs on its own queue: creating the tap can block inside Core Audio
-    /// while macOS waits for the system-audio permission prompt, and the menu bar
-    /// UI must stay alive (and quittable) while that happens.
     private var setupQueue: DispatchQueue?
     private(set) var isWaitingForPermission = false
     private var deviceListener: AudioObjectPropertyListenerBlock?
@@ -128,8 +140,6 @@ final class AudioEngine: @unchecked Sendable {
         onStateChange?(state)
         AppLog.write("engine starting (token \(token))")
 
-        // A previous attempt may still be stuck inside Core Audio; a fresh queue
-        // keeps that from blocking this one.
         let queue = DispatchQueue(label: "com.xaepudin.konvolusi.engine-setup.\(token)", qos: .userInitiated)
         setupQueue = queue
         queue.async { [weak self] in
@@ -142,11 +152,12 @@ final class AudioEngine: @unchecked Sendable {
         do {
             let tap = try SystemAudioTap()
             let rate = tap.sampleRate
-            let ring = AudioRingBuffer(capacity: 32_768)
+            let ring = AudioRingBuffer(capacity: Self.defaultRingCapacity)
             let capture = TapCapture(deviceID: tap.aggregateDeviceID,
                                      format: tap.streamFormat,
                                      ring: ring,
-                                     level: inputLevel,
+                                     levelLeft: inputLevelLeft,
+                                     levelRight: inputLevelRight,
                                      frameCounter: capturedFrames,
                                      maxCallbackFrames: maxTapFrames)
             let output = try OutputUnit(engine: self, sampleRate: rate)
@@ -155,7 +166,6 @@ final class AudioEngine: @unchecked Sendable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 guard self.generation == token else {
-                    // A stop or a newer start overtook this attempt: undo it.
                     AppLog.write("engine setup for token \(token) discarded")
                     capture.stop()
                     output.stop()
@@ -169,9 +179,10 @@ final class AudioEngine: @unchecked Sendable {
                 self.sampleRate = rate
                 self.sourceDescription = CoreAudio.deviceName(CoreAudio.defaultOutputDevice())
                 self.captureFormatDescription = CoreAudio.describe(tap.streamFormat)
-                self.driftDrops = 0
+                self.driftDropsCounter.store(0)
+                self.driftCounter = 0
                 self.processor.reset()
-                self.performImpulseResponseLoad()
+                self.performImpulseResponseLoad(applyToProcessor: true)
                 self.startOutputWhenReady(token: token, began: began)
                 self.state = .running
                 self.onStateChange?(self.state)
@@ -204,13 +215,17 @@ final class AudioEngine: @unchecked Sendable {
         outputStarted = false
         isWaitingForPermission = false
         processor.reset()
-        inputLevel.store(0)
-        outputLevel.store(0)
+        inputLevelLeft.store(0)
+        inputLevelRight.store(0)
+        outputLevelLeft.store(0)
+        outputLevelRight.store(0)
+        outputPeakLeft.store(0)
+        outputPeakRight.store(0)
         capturedFrames.store(0)
         renderCallbacks.store(0)
         maxTapFrames.store(0)
         maxRenderFrames.store(0)
-        ringFill = 0
+        ringFillCounter.store(0)
         if state != .stopped {
             state = .stopped
             onStateChange?(state)
@@ -226,13 +241,6 @@ final class AudioEngine: @unchecked Sendable {
         if state == .running { stop() } else { start() }
     }
 
-    /// Waits briefly for the tap to fill the ring, then starts playback.
-    ///
-    /// Core Audio only delivers tap buffers once something is playing. Waiting
-    /// for audio forever would leave the output unit stopped while the tap could
-    /// already be muting system audio, so after two seconds we start the output
-    /// unit with silence. When the user starts a song, capture starts filling the
-    /// ring and the already-running output unit plays it.
     private func startOutputWhenReady(token: Int, began: Date, ticks: Int = 0) {
         guard generation == token, let ring, let output else { return }
         let captured = capturedFrames.load()
@@ -248,23 +256,17 @@ final class AudioEngine: @unchecked Sendable {
             return
         }
 
-        // Drop the startup backlog before anything is audible: the tap fills the
-        // ring for a second or two while the output unit is being prepared, and
-        // that backlog would otherwise be permanent latency. Nothing has been
-        // played yet, so trimming here is inaudible.
         let excess = ring.fill - target
         if excess > 0 { ring.dropOldest(excess) }
 
         do {
             try output.start()
             outputStarted = true
-            AppLog.write(String(format: "output started after %.2fs (captured %.0f frames, tap buffer %.0f, "
+            AppLog.write(String(format: "output started after %.2fs (captured %lld frames, tap buffer %lld, "
                                 + "trimmed %d frames, fill %d%@)",
                                 tapDelay, captured, maxTapFrames.load(), max(0, excess), ring.fill,
                                 ready ? "" : ", started with silence while waiting for audio"))
         } catch {
-            // Never leave the system muted with nothing playing: stop the whole
-            // engine so the tap is destroyed and audio is restored.
             let message = error.localizedDescription
             AppLog.write("output unit failed to start: \(message)")
             stop()
@@ -284,7 +286,6 @@ final class AudioEngine: @unchecked Sendable {
 
     private func handleDefaultDeviceChange() {
         guard state == .running else { return }
-        // A device switch fires several notifications in a row.
         deviceChangeWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.state == .running else { return }
@@ -297,54 +298,67 @@ final class AudioEngine: @unchecked Sendable {
     // MARK: - Impulse response
 
     /// Loads, resamples to the running sample rate and publishes the impulse
-    /// response. Called on the control thread; the audio thread only ever sees
-    /// a finished, immutable convolver pair.
+    /// response. Even when stopped, decodes the waveform envelope so the UI
+    /// scope stays responsive while auditioning or browsing offline.
     func reloadImpulseResponse() {
-        // While stopped the load is deferred: start() reloads at the rate the
-        // tap actually reports, so doing it twice would be wasted work.
-        guard state == .running else { return }
-        performImpulseResponseLoad()
+        performImpulseResponseLoad(applyToProcessor: state == .running)
     }
 
-    private func performImpulseResponseLoad() {
+    private func performImpulseResponseLoad(applyToProcessor: Bool) {
+        loadGeneration += 1
+        let token = loadGeneration
         let url = selectedIR
-        let rate = sampleRate
+        let rate = applyToProcessor ? sampleRate : nil
         let normalize = normalizeImpulseResponse
+
         loadQueue.async { [weak self] in
             guard let self else { return }
             guard let url else {
-                self.processor.unload()
+                if applyToProcessor { self.processor.unload() }
                 DispatchQueue.main.async {
+                    guard self.loadGeneration == token else { return }
                     self.impulseResponseName = nil
                     self.impulseResponseError = nil
+                    self.impulseResponseEnvelope = nil
+                    self.onImpulseResponseChange?(nil, nil, nil)
                 }
                 return
             }
             do {
                 let response = try IRFile.load(url: url, targetSampleRate: rate, normalize: normalize)
-                self.processor.load(response)
-                let block = self.processor.latency
-                AppLog.write("loaded impulse response '\(response.name)' "
-                    + "\(response.frameCount) taps, \(response.channelCount)ch, "
-                    + "\(String(format: "%.2f", response.duration))s at \(Int(rate)) Hz -> "
-                    + "block \(block) (\(String(format: "%.1f", Double(block) / rate * 1000)) ms), "
-                    + "total added latency \(Int(self.totalLatencyMilliseconds)) ms")
+                let envelope = response.amplitudeEnvelope(bins: 140)
+                if applyToProcessor {
+                    self.processor.load(response)
+                    let block = self.processor.latency
+                    let effectiveRate = rate ?? response.sampleRate
+                    AppLog.write("loaded impulse response '\(response.name)' "
+                        + "\(response.frameCount) taps, \(response.channelCount)ch, "
+                        + "\(String(format: "%.2f", response.duration))s at \(Int(effectiveRate)) Hz -> "
+                        + "block \(block) (\(String(format: "%.1f", Double(block) / effectiveRate * 1000)) ms), "
+                        + "total added latency \(Int(self.totalLatencyMilliseconds)) ms")
+                }
                 DispatchQueue.main.async {
+                    guard self.loadGeneration == token else { return }
                     self.impulseResponseName = response.name
                     self.impulseResponseError = nil
+                    self.impulseResponseEnvelope = envelope
+                    self.onImpulseResponseChange?(envelope, response.name, nil)
                 }
             } catch {
                 AppLog.write("impulse response failed: \(error.localizedDescription)")
                 DispatchQueue.main.async {
+                    guard self.loadGeneration == token else { return }
                     self.impulseResponseError = error.localizedDescription
+                    self.onImpulseResponseChange?(self.impulseResponseEnvelope,
+                                                  self.impulseResponseName,
+                                                  error.localizedDescription)
                 }
             }
         }
     }
 
-    /// Impulse response length in frames, for the UI's latency readout.
+    /// Impulse response length + current buffering latency in frames.
     var totalLatencyFrames: Int {
-        // Occupancy actually measured by the audio thread is the honest number.
         processor.latency + max(ringFill, bufferTargetFrames)
     }
 
@@ -354,13 +368,13 @@ final class AudioEngine: @unchecked Sendable {
 
     // MARK: - Audio thread
 
-    /// Called by the output unit. Pulls from the ring, convolves, and writes the
-    /// result into Core Audio's buffers.
+    /// Called by the output unit on Core Audio's real-time render thread.
+    /// Zero allocations, zero locks, zero logging.
     func renderOutput(frameCount: Int, ioData: UnsafeMutablePointer<AudioBufferList>) -> OSStatus {
-        let isFirstCallback = renderCallbacks.load() == 0
-        if isFirstCallback { AppLog.write("first render callback (\(frameCount) frames)") }
-        renderCallbacks.store(renderCallbacks.load() + 1)
-        maxRenderFrames.storeMaximum(Float(frameCount))
+        let countSoFar = renderCallbacks.add(1)
+        let isFirstCallback = countSoFar == 1
+        maxRenderFrames.storeMaximum(Int64(frameCount))
+
         let list = UnsafeMutableAudioBufferListPointer(ioData)
         guard let ring, list.count >= 1, let firstData = list[0].mData else {
             for buffer in list {
@@ -376,18 +390,19 @@ final class AudioEngine: @unchecked Sendable {
             right = left
         }
 
-        // The tap keeps filling the ring while the output unit is starting up,
-        // so the real backlog is whatever accumulated by the first callback.
-        // Trimming here is inaudible: nothing has been played yet.
         if isFirstCallback {
             let excess = ring.fill - bufferTargetFrames
             if excess > 0 {
                 ring.dropOldest(excess)
-                AppLog.write("trimmed \(excess) startup frames at first render (buffer \(ring.fill))")
             }
         }
 
         var offset = 0
+        var blockRmsLeft: Float = 0
+        var blockRmsRight: Float = 0
+        var blockPeakLeft: Float = 0
+        var blockPeakRight: Float = 0
+
         while offset < frameCount {
             let count = min(scratchCapacity, frameCount - offset)
             let received = ring.read(into: scratchLeft, scratchRight, count: count)
@@ -402,29 +417,41 @@ final class AudioEngine: @unchecked Sendable {
             memcpy(left + offset, renderLeft, count * MemoryLayout<Float>.size)
             memcpy(right + offset, renderRight, count * MemoryLayout<Float>.size)
 
-            var rms: Float = 0
-            vDSP_rmsqv(renderLeft, 1, &rms, vDSP_Length(count))
-            outputLevel.store(rms)
+            var rmsL: Float = 0
+            var rmsR: Float = 0
+            var peakL: Float = 0
+            var peakR: Float = 0
+            vDSP_rmsqv(renderLeft, 1, &rmsL, vDSP_Length(count))
+            vDSP_rmsqv(renderRight, 1, &rmsR, vDSP_Length(count))
+            vDSP_maxmgv(renderLeft, 1, &peakL, vDSP_Length(count))
+            vDSP_maxmgv(renderRight, 1, &peakR, vDSP_Length(count))
+            blockRmsLeft = max(blockRmsLeft, rmsL)
+            blockRmsRight = max(blockRmsRight, rmsR)
+            blockPeakLeft = max(blockPeakLeft, peakL)
+            blockPeakRight = max(blockPeakRight, peakR)
+
             offset += count
         }
+
+        outputLevelLeft.store(blockRmsLeft)
+        outputLevelRight.store(blockRmsRight)
+        outputPeakLeft.storeMaximum(blockPeakLeft)
+        outputPeakRight.storeMaximum(blockPeakRight)
 
         applyDriftControl(ring: ring)
         return noErr
     }
 
-    /// Both devices share the same hardware clock in the common case, so the
-    /// ring stays put. If it does drift, trim a single frame at a time rather
-    /// than letting latency creep.
     private func applyDriftControl(ring: AudioRingBuffer) {
         let fill = ring.fill
-        ringFill = fill
+        ringFillCounter.store(Int64(fill))
         let target = max(bufferTargetFrames, 256)
         let highWater = target + target / 2
         if fill > highWater {
             driftCounter += 1
             if driftCounter > 4 {
                 ring.dropOldest(1)
-                driftDrops += 1
+                driftDropsCounter.add(1)
                 driftCounter = 0
             }
         } else {

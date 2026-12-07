@@ -126,8 +126,8 @@ enum Diagnostics {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
-            peakInput = max(peakInput, engine.inputLevel.load())
-            peakOutput = max(peakOutput, engine.outputLevel.load())
+            peakInput = max(peakInput, engine.maxInputLevel)
+            peakOutput = max(peakOutput, engine.maxOutputLevel)
             minimumFill = min(minimumFill, engine.ringFill)
             maximumFill = max(maximumFill, engine.ringFill)
         }
@@ -140,8 +140,8 @@ enum Diagnostics {
         log("  ring fill range  : \(minimumFill == Int.max ? 0 : minimumFill)…\(maximumFill) frames")
         log("  dropouts         : \(engine.missingFrames) under, \(engine.droppedFrames) over")
         log("  drift trims      : \(engine.driftDrops)")
-        log("  buffers          : tap \(Int(engine.maxTapFrames.load())) frames, "
-            + "output \(Int(engine.maxRenderFrames.load())) frames")
+        log("  buffers          : tap \(engine.maxTapFrames.load()) frames, "
+            + "output \(engine.maxRenderFrames.load()) frames")
         log("  impulse response : \(engine.impulseResponseName ?? "(none)")")
         if let error = engine.impulseResponseError { log("  IR error         : \(error)") }
         log("  added latency    : \(Int(engine.totalLatencyMilliseconds)) ms")

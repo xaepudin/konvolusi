@@ -40,6 +40,37 @@ public enum IRFile {
         supportedExtensions.contains(url.pathExtension.lowercased())
     }
 
+    /// Reads basic audio file metadata (duration, sample rate, channel count)
+    /// without decoding the entire file into memory.
+    public static func inspectMetadata(url: URL) -> IRFileMetadata? {
+        if let file = try? AVAudioFile(forReading: url) {
+            return metadata(from: file)
+        }
+        let manager = FileManager.default
+        let temporary = manager.temporaryDirectory
+            .appendingPathComponent("irs-meta-\(UUID().uuidString).wav")
+        defer { try? manager.removeItem(at: temporary) }
+        guard (try? manager.copyItem(at: url, to: temporary)) != nil,
+              let file = try? AVAudioFile(forReading: temporary) else {
+            return nil
+        }
+        return metadata(from: file)
+    }
+
+    private static func metadata(from file: AVAudioFile) -> IRFileMetadata? {
+        let format = file.fileFormat
+        let frames = Int(file.length)
+        let rate = format.sampleRate
+        let channels = Int(format.channelCount)
+        guard frames > 0, rate > 0, channels > 0 else { return nil }
+        return IRFileMetadata(
+            duration: Double(frames) / rate,
+            sampleRate: rate,
+            channelCount: min(channels, 2),
+            frameCount: frames
+        )
+    }
+
     // MARK: - Loading
 
     public static func load(url: URL,
