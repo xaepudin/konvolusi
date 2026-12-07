@@ -2,333 +2,127 @@
 
 **Rediscover the songs you love.**
 
-Put a room, a tape machine, a telephone, or a cathedral in the path of everything
-your Mac plays. Konvolusi is a small menu bar app for macOS that applies an `.irs`
-impulse response to system audio. It is a convolver and nothing else: no player, no
-plugin host, no account, no subscription.
+Konvolusi is a native macOS system-wide impulse response convolver. Drop a concert hall, studio room, cassette deck, vintage radio, or your own `.irs` acoustic measurement directly into your Mac's audio path — with no virtual audio driver, no plugin host, no account, and zero network traffic.
 
 ```
- every app's audio ──▶ Konvolusi ──▶ your speakers or headphones
-                        (your .irs)
+every app's audio ──▶ Konvolusi (Core Audio Tap + FFT Convolution) ──▶ speakers / headphones
 ```
 
-Load a response and music, videos, calls, and games all come out as if they were
-recorded in that space — or through that radio speaker, tape deck, or phone line.
+![Konvolusi main studio window](docs/assets/screenshot-main.png)
 
-## What you get
+## Highlights
 
-- **System-wide processing.** Works with any app that plays audio. There is no
-  per-app setup and no virtual audio driver to install.
-- **15 built-in impulse responses**, generated on first launch: rooms, halls, a
-  cathedral, a plate, a stairwell, a car cabin, a cassette tape, an old radio, a
-  telephone, and more.
-- **Your own `.irs` files.** Add `.irs`, WAV, AIFF, CAF, FLAC, or M4A files; they
-  are copied into Konvolusi's library and can be removed again.
-- **Wet/dry mix, output gain, bypass, and normalization**, plus live input and
-  output meters.
-- **Two ways in.** A menu bar panel for quick changes and a conventional window
-  with Control, Library, Diagnostics, Settings, and About sections in a fixed
-  sidebar. Launching Konvolusi opens the window; closing it returns the app to
-  menu-bar-only background operation.
-- **Low overhead.** With only the menu bar item, idle is typically under 1% of a CPU
-  core and a long response is about 2–4%. The main window's live meters cost about
-  5–6% while it is open; close it for the lowest battery use.
-- **Local only.** No network access, no telemetry, no accounts. Audio is processed
-  on your Mac and never leaves it.
+- **System-wide, driver-free audio processing.** Uses macOS Core Audio process taps (`macOS 15+`) to convolve audio from every app simultaneously with no kernel extensions or virtual audio devices.
+- **Unified studio workspace & menu bar quick panel.** Audition spaces from a searchable, categorized sidebar while watching the live acoustic impulse envelope, stereo L/R RMS & peak-hold meters, and Wet/Dry mix controls in real time. Close the window anytime to keep Konvolusi running quietly in the menu bar.
+- **15 built-in impulse responses** synthesized locally on first launch — rooms, halls, a cathedral, a plate, a stairwell, a car cabin, cassette tape, vintage radio, telephone, speech clarity, and night-listening curves.
+- **Drag-and-drop your own IRs.** Drop or import `.irs`, WAV, AIFF, CAF, FLAC, or M4A files (mono or stereo, any sample rate, up to 10 seconds). Pin your favorites for instant recall from the sidebar and menu bar.
+- **Click-free real-time DSP.** Partitioned FFT convolution with adaptive block sizing, smoothed Wet/Dry mix & ±24 dB output gain, instant A/B bypass, loudness normalization, and a digital-silence fast path.
+- **100% local and private.** Audio stays strictly in memory on your Mac. No network code, no telemetry, no accounts.
+
+<p align="center">
+  <img src="docs/assets/screenshot-menubar.png" alt="Konvolusi menu bar quick panel" width="340" />
+</p>
 
 ## Requirements
 
-- macOS 15 Sequoia or later
-- Apple silicon or Intel Mac
-- Permission for **System Audio Recording** (macOS asks on first launch)
+- **macOS 15 Sequoia** or later (Apple silicon or Intel)
+- **System Audio Recording** permission (requested by macOS on first launch)
 
 ## Install
 
-1. Download `Konvolusi-<version>-macos.zip` from the
-   [latest release](https://github.com/xaepudin/konvolusi/releases/latest).
-2. Unzip it and drag **Konvolusi.app** into `/Applications`.
-3. The app is ad-hoc signed and not notarized by Apple, so the first launch needs
-   one extra step:
-   - In Finder, **Control-click** (or right-click) **Konvolusi.app** and choose
-     **Open**, then confirm **Open**; or
-   - if macOS still blocks it, run:
-
+1. Download `Konvolusi-<version>-macos.zip` (or `.dmg`) from the [latest release](https://github.com/xaepudin/konvolusi/releases/latest).
+2. Unzip and move **Konvolusi.app** into `/Applications`.
+3. Because release builds are ad-hoc signed rather than notarized with a paid Apple Developer ID, approve the first launch once:
+   - Right-click (Control-click) **Konvolusi.app** → **Open** → **Open**; or
+   - Clear the quarantine flag in Terminal:
      ```sh
      xattr -dr com.apple.quarantine /Applications/Konvolusi.app
      ```
-
-4. Start the app. The main window opens with a welcome sheet explaining the menu
-   bar icon and the audio permission.
-5. Choose **Open Konvolusi** in the welcome sheet, then allow **System Audio
-   Recording** when macOS asks. If you miss the prompt, enable Konvolusi under
-   **System Settings › Privacy & Security › Screen & System Audio Recording**,
-   then click **Start** in Konvolusi.
-6. Play something and pick **Large Hall** to hear the effect immediately.
-
-> **Why the warning?** Apple notarization requires a paid Developer ID
-> certificate. This build is signed ad-hoc so it can run, but Gatekeeper cannot
-> verify its origin. If you prefer, build it yourself — see
-> [docs/building.md](docs/building.md).
-
-## First run
-
-On first launch Konvolusi creates:
-
-```
-~/Library/Application Support/Konvolusi/Impulse Responses/
-```
-
-and fills it with 15 generated responses. Nothing is downloaded. The first
-selection is **Large Hall**; try **Small Room** at 30% for something subtle, or
-**Telephone** at 100% for the obvious effect.
-
-A welcome sheet explains the menu bar icon and the permission the first time the
-main window opens. If you dismiss it with **Not now**, both the window and the
-welcome sheet return on the next launch. You can also reopen it from
-**Settings… → Setup → Show the welcome screen again**.
+4. Launch Konvolusi, click **Start Konvolusi** in the welcome guide, and allow **System Audio Recording** when macOS prompts.
+5. Play any track and pick **Large Hall** or **Warm Desk** to hear the difference immediately.
 
 ## Using Konvolusi
 
-There are two surfaces:
+### Main Window & Menu Bar
+- **Main Window** opens at launch (or from **Open Window** in the menu bar panel / relaunching Konvolusi from Spotlight). It stays in the Dock while open; closing it returns Konvolusi to menu-bar-only background operation while audio processing continues uninterrupted.
+- **Menu Bar Quick Panel** gives one-click access to engine power, A/B Bypass, previous/next IR stepping, Favorites, Mix & Output Gain, and live stereo meters.
+- **Settings (`⌘,`)** lets you enable **Launch at Login**, manage normalization defaults, open the library folder in Finder, or restore missing built-in spaces.
+- **Engine Diagnostics (`⌘D`)** (or clicking **Diagnostics** in the bottom status bar) inspects live sample rate, active output device, latency, ring buffer occupancy, dropout/drift counters, and logs, with one-click **Copy Report**.
 
-- **Main window.** Opened on first launch, or from **Open Konvolusi…** in the menu
-  bar panel. It has five sections in a fixed sidebar: Control, Library, Diagnostics,
-  Settings, and About. The sidebar cannot collapse.
-- **Menu bar panel.** Click the Konvolusi ring icon for quick access to the response
-  picker, mix, gain, bypass, normalization, and meters.
+### Keyboard Shortcuts
 
-The app appears in the Dock and ⌘-Tab while the main window is open. Closing the
-window removes it from both, but it is not quitting: audio processing keeps
-running, the menu bar icon stays, and the live meters stop so the app drops back to
-its menu-bar CPU profile. To show the window again, use the menu bar or launch
-Konvolusi again from Spotlight/Finder — the existing process is reused, not
-duplicated. **Quit Konvolusi** from the menu bar panel stops audio and exits.
-
-The menu bar panel and the main window share the same controls, so a change in one
-is reflected in the other.
-
-| Control | What it does |
+| Action | Shortcut |
 | --- | --- |
-| **Impulse response** | Pick a built-in response or one you added |
-| **Add IR…** | Choose one or more files; they are copied into the library |
-| **Remove** | Delete the selected added IR; built-ins cannot be removed |
-| **ⓘ buttons** | Click for explanations of Mix, Output gain, Bypass, Normalize, and Levels |
-| **Mix** | Wet/dry blend. 100% is fully convolved; lower values mix the dry signal back in, time-aligned |
-| **Output gain** | Make-up gain after the effect, from −24 dB to +24 dB |
-| **Bypass** | Instant A/B without unloading the response |
-| **Normalize impulse response** | Match perceived level between responses so switching does not jump in loudness |
-| **In / Out meters** | Confirm that audio is being captured and played back |
-| **Start / Stop** | Enable or disable processing without quitting |
-| **Open Konvolusi…** | Open the main window |
-| **Settings…** | Open the Settings section: background behavior, permission shortcut, welcome screen, version |
-| **Quit Konvolusi** | Stop processing and restore normal audio immediately |
+| Start / Stop Engine | `⌘↩` |
+| Toggle A/B Bypass | `⌘B` |
+| Previous / Next Impulse Response | `⌘[` / `⌘]` |
+| Filter Impulse Responses | `⌘F` |
+| Add Impulse Responses… | `⌘I` |
+| Reset Output Gain to 0 dB | `⌘0` |
+| Normalize Loudness | `⌘⇧N` |
+| Engine Diagnostics… | `⌘D` |
+| Show Library in Finder | `⌘⇧L` |
+| Refresh Library | `⌘R` |
+| Settings | `⌘,` |
+| Remove Selected Imported IR | `⌫` |
 
-The footer shows the sample rate, output device, loaded response, added latency,
-and buffer diagnostics. Dropouts and drift trims should stay at zero. A level
-meter is blank while no audio is being captured.
+### Built-in Impulse Responses
 
-Click the **ⓘ** button next to Mix, Output gain, Bypass, Normalize, or Levels for a
-short explanation. The impulse response, status, and diagnostics areas intentionally
-stay free of extra info.
+Generated locally into `~/Library/Application Support/Konvolusi/Impulse Responses/` on first launch:
 
-The **Library** section lists the built-in responses plus the IRs you added, with
-buttons to add, remove, normalize, and refresh. The **Diagnostics** section shows
-the same status as the footer, with buttons to open the privacy pane, open the log,
-show the logs in Finder, and copy a support report. The **About** section has the
-version and licence links. **Settings** is a normal sidebar section, so it uses the
-same main window as the rest of the app; the menu bar panel's **Settings…** button
-opens that section directly.
+| Category | Response | Length | Character | Suggested Mix |
+| --- | --- | --- | --- | --- |
+| **Spaces** | Warm Desk | 0.24 s | Near-field ambience that opens up headphones | 25% |
+| **Spaces** | Studio Room | 0.42 s | Tight, controlled tracking room | 35% |
+| **Spaces** | Small Room | 0.70 s | Natural everyday room | 30% |
+| **Spaces** | Plate | 1.35 s | Dense, bright studio plate reverb | 40% |
+| **Spaces** | Stairwell | 1.70 s | Parallel walls with metallic flutter echo | 35% |
+| **Spaces** | Large Hall | 2.60 s | Expansive concert hall with warm high-end decay | 45% |
+| **Spaces** | Cathedral | 4.40 s | Huge, slow stone reverberation | 30% |
+| **Tone** | Cassette Tape | 0.12 s | Bass head bump and gently rolled-off highs | 85% |
+| **Tone** | Telephone | 0.12 s | 300 Hz – 3.4 kHz narrowband phone line | 100% |
+| **Tone** | Old Radio Speaker | 0.18 s | Band-limited 1930s tabletop speaker | 100% |
+| **Tone** | Car Cabin | 0.22 s | Glass comb reflections and warm low-end boom | 55% |
+| **Tone** | Tin Can | 0.30 s | Modal metal shell with inharmonic resonances | 70% |
+| **EQ** | Speech Lift | 0.16 s | Cuts low rumble and boosts vocal clarity | 100% |
+| **EQ** | Night Mode | 0.16 s | Equal-loudness bass and treble contour for quiet listening | 100% |
+| **EQ** | Identity (control) | 1 tap | Transparent reference impulse for A/B testing | 100% |
 
-### Keyboard and VoiceOver
+### Adding Your Own `.irs` Files
 
-- Every window control is reachable with **Full Keyboard Access** (Control-F7 to
-  enable it in some macOS versions) and has a VoiceOver label; sliders announce
-  their current values and the meters announce decibel levels.
-- The menu bar icon announces “Konvolusi, Running” or “Konvolusi, Stopped”.
-- The main window uses a standard sidebar, buttons, lists, and text fields, so the
-  usual VoiceOver navigation works.
-- The main window is independent of the menu bar panel; closing it does not quit
-  the app or stop audio processing. The app stays in the menu bar.
+Drag and drop `.irs`, `.wav`, `.wave`, `.aif`, `.aiff`, `.caf`, `.flac`, or `.m4a` files anywhere onto the Konvolusi window — or press `⌘I` (**Add IR**). Files are copied into Konvolusi's library folder, resampled automatically to match your output device, and can be deleted anytime without touching the originals.
 
-### Mixing tips
-
-- **Rooms, halls, and cathedrals:** 20–50% wet. More sounds impressive for a
-  minute and tiring after ten.
-- **Character effects** (telephone, radio, tape, tin can): often best at 100%.
-- **Headphones:** a little **Warm Desk** at 20–30% takes the sealed-in feeling
-  away without sounding like an effect.
-- **Laptop speakers:** **Speech Lift** or **Night Mode** at 100% can make quiet
-  listening and dialogue clearer.
-
-### The built-in library
-
-| Response | Length | Character | Try at |
-| --- | --- | --- | --- |
-| Identity (control) | 1 tap | Transparent; useful for A/B tests | 100% |
-| Speech Lift | 0.16 s | Cuts rumble, lifts the consonant band | 100% |
-| Night Mode | 0.16 s | Equal-loudness bass/treble lift for quiet listening | 100% |
-| Warm Desk | 0.24 s | Barely-there space for headphones | 20–30% |
-| Studio Room | 0.42 s | General-purpose small room | 25–40% |
-| Plate | 1.35 s | Dense, bright mix glue | 30–60% |
-| Small Room | 0.70 s | Everyday room | 20–40% |
-| Car Cabin | 0.22 s | Glass comb and low-end boom | 40–70% |
-| Stairwell | 1.70 s | Flutter echo off hard parallel walls | 25–50% |
-| Cassette Tape | 0.12 s | Warm, dull top, gentle head bump | 60–100% |
-| Old Radio Speaker | 0.18 s | 1930s box, very band-limited | 100% |
-| Telephone | 0.12 s | 300 Hz–3.4 kHz phone line | 100% |
-| Large Hall | 2.60 s | The canonical big reverb | 40–80% |
-| Cathedral | 4.40 s | Enormous and slow | 20–40% |
-| Tin Can | 0.30 s | Struck metal shell, inharmonic modes | 100% |
-
-These are **synthesised**, not recordings of real places. The spaces are
-plausible rather than measured; the perceptual curves and the physical model are
-where synthesis works best. See
-[docs/impulse-responses.md](docs/impulse-responses.md) for how they are made and
-how to use your own files.
-
-## Using your own impulse responses
-
-1. Click **Add IR…** and choose one or more files.
-2. Konvolusi copies them into its library and selects the first one.
-3. Use **Remove** to delete an added IR. The built-in responses stay available.
-
-Supported formats are `.irs`, `.wav`, `.wave`, `.aif`, `.aiff`, `.caf`, `.flac`,
-and `.m4a`. Mono and stereo are both fine, any sample rate is resampled on load,
-and responses longer than 10 seconds are rejected. Adding a file does not change
-the built-in library or move your original file.
-
-Only use impulse responses you have the right to use. **A file being free to
-download does not mean it is free to redistribute.** The repository ships only
-responses generated by Konvolusi itself; third-party packs are not included because
-their licences are often unclear or absent. See
-[docs/impulse-responses.md](docs/impulse-responses.md#licensing-and-provenance).
+> Only commit or share impulse responses with a clear redistribution licence. See [docs/impulse-responses.md](docs/impulse-responses.md#licensing-and-provenance).
 
 ## Troubleshooting
 
-### The app does not open
+- **macOS blocks first launch:** Control-click `Konvolusi.app` → **Open**, or run `xattr -dr com.apple.quarantine /Applications/Konvolusi.app`.
+- **No audio is being processed:** Open **System Settings › Privacy & Security › Screen & System Audio Recording**, enable **Konvolusi**, and press **Start** (`⌘↩`). Note that rebuilding an ad-hoc signed binary changes its signature and may require re-enabling the permission.
+- **System audio went silent:** Konvolusi's 6-second watchdog automatically restarts stalled output callbacks. Pressing **Stop** or quitting Konvolusi always destroys the process tap and immediately restores normal system audio.
+- **Crackles or dropouts:** Open **Diagnostics (`⌘D`)** to inspect underruns and buffer fill. Shorter impulse responses use less CPU and lower latency; switching the output device once rebuilds the Core Audio graph.
 
-Gatekeeper is blocking the ad-hoc build. Control-click the app and choose
-**Open**, or remove the quarantine flag:
-
-```sh
-xattr -dr com.apple.quarantine /Applications/Konvolusi.app
-```
-
-### There is no menu bar icon
-
-The menu bar can hide items when it is crowded or when a notch is present.
-Launch Konvolusi again from Spotlight or Finder: the existing process comes forward
-and opens the main window, without starting a second instance. Closing that window
-returns the app to the menu bar only.
-
-### No audio is processed
-
-- Open the panel. If it says **Waiting for System Audio Recording permission**,
-  enable Konvolusi in **System Settings › Privacy & Security › Screen & System Audio
-  Recording** and click **Start**.
-- If the panel says **Engine stopped**, click **Start**.
-- Make sure only one copy of Konvolusi is running. Two copies fight over the same
-  audio and will mute it.
-- Play something for a few seconds. Core Audio may not deliver tap buffers until
-  audio actually starts.
-
-### System audio became silent
-
-Konvolusi mutes the original audio while it reads the system tap, so a failure in
-the output path would otherwise mean silence. A watchdog restarts the engine if
-audio keeps arriving but output callbacks stop. If you still hear silence, click
-**Stop** and then **Start**, or quit Konvolusi with **Quit Konvolusi** — quitting
-always releases the mute.
-
-### Crackles, dropouts, or drift trims
-
-Open the panel and look at the footer. A few trims at startup are normal; a
-steadily climbing count is not. Try:
-
-- a shorter impulse response (the **Added latency** line shows the trade-off);
-- closing other audio-heavy apps;
-- switching the output device once to rebuild the audio graph.
-
-For a detailed report, see [docs/diagnostics.md](docs/diagnostics.md).
-
-### macOS asks for permission again after an update
-
-The ad-hoc signature changes whenever the app is rebuilt, so macOS may treat it as
-a new app. Enable it again in System Settings, or build with a stable signing
-identity. See [docs/building.md](docs/building.md#signing-and-notarization).
-
-### Latency feels high
-
-Added latency depends on the response length and is chosen automatically:
-
-| Response length | Added latency |
-| --- | --- |
-| 0.55 s or shorter | about 5 ms |
-| 0.55–1.7 s | about 11 ms |
-| longer than 1.7 s | about 21 ms |
-
-plus output buffering (roughly 11–17 ms in practice). Use a shorter response if
-you need tighter timing. The technical details are in
-[docs/dsp.md](docs/dsp.md#latency-and-partitioning).
-
-## Privacy
-
-Konvolusi captures the audio your Mac is playing so it can convolve it and play the
-result back. That is the whole data flow:
-
-- no network code, no analytics, no crash reporting, no accounts;
-- audio is processed in memory and is not written to disk;
-- the app writes only local logs under `~/Library/Logs/Konvolusi/`, and the
-  built-in responses under `~/Library/Application Support/Konvolusi/`.
-
-The System Audio Recording permission is powerful — treat it like screen
-recording. You can revoke it at any time in **System Settings › Privacy &
-Security › Screen & System Audio Recording**.
-
-## Uninstall
-
-1. Open the panel and choose **Quit Konvolusi** (this releases the audio mute).
-2. Drag **Konvolusi.app** to the Trash.
-3. Optionally remove your settings, logs, and generated responses:
-
-   ```sh
-   rm -rf ~/Library/Application\ Support/Konvolusi
-   rm -rf ~/Library/Logs/Konvolusi
-   ```
-
-## Build from source
+## Build from Source
 
 ```sh
 git clone https://github.com/xaepudin/konvolusi.git
-cd Konvolusi
+cd konvolusi
+swift test
 ./build.sh
 open dist/Konvolusi.app
 ```
 
-Full instructions, CLI usage, testing, and release packaging are in
-[docs/building.md](docs/building.md).
+No third-party dependencies — builds directly with Swift 6 / Xcode on macOS 15+.
 
 ## Documentation
 
 | Document | Contents |
 | --- | --- |
-| [docs/README.md](docs/README.md) | Documentation index |
-| [docs/building.md](docs/building.md) | Build, test, CLI, packaging, signing |
-| [docs/architecture.md](docs/architecture.md) | Audio pipeline, threading, lifecycle |
-| [docs/dsp.md](docs/dsp.md) | Convolution, latency, normalization, performance |
-| [docs/impulse-responses.md](docs/impulse-responses.md) | `.irs` format, built-in library, licensing |
-| [docs/diagnostics.md](docs/diagnostics.md) | Permissions, logs, `--diagnose`, benchmarks |
-| [docs/release.md](docs/release.md) | Release checklist and publication |
+| [docs/architecture.md](docs/architecture.md) | Audio pipeline, threading, `@Observable` UI architecture, lifecycle, watchdog |
+| [docs/dsp.md](docs/dsp.md) | Partitioned FFT convolution, latency, parameter smoothing, normalization, performance |
+| [docs/impulse-responses.md](docs/impulse-responses.md) | `.irs` format, synthesis generators, licensing and provenance |
+| [docs/building.md](docs/building.md) | Build targets, `irsconv` CLI, `--diagnose`, packaging, signing, versioning |
 
-## Contributing
+## License
 
-Issues and pull requests are welcome. Please read
-[CONTRIBUTING.md](CONTRIBUTING.md) first, especially the rule about not
-committing impulse responses without a clear redistribution licence.
-
-## Licence
-
-- **Source code:** [GPL-3.0-only](LICENSE).
-- **Generated impulse responses** in `Impulse Responses/`: [CC0 1.0](LICENSE-IRS)
-  (public domain dedication). Use them in music, videos, and anything else
-  without attribution.
+- **Source code:** [GPL-3.0-only](LICENSE)
+- **Generated impulse responses:** [CC0 1.0](LICENSE-IRS) (public domain — free to use anywhere without attribution)

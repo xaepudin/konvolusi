@@ -12,9 +12,10 @@ final class TapCapture: @unchecked Sendable {
     let format: AudioStreamBasicDescription
 
     private let ring: AudioRingBuffer
-    private let level: AtomicLevel
-    private let frameCounter: AtomicLevel
-    private let maxCallbackFrames: AtomicLevel
+    private let levelLeft: AtomicLevel
+    private let levelRight: AtomicLevel
+    private let frameCounter: AtomicCounter
+    private let maxCallbackFrames: AtomicCounter
     private var ioProcID: AudioDeviceIOProcID?
 
     private let scratchCapacity = 16_384
@@ -28,12 +29,18 @@ final class TapCapture: @unchecked Sendable {
     private let bytesPerSample: Int
     private let channels: Int
 
-    init(deviceID: AudioObjectID, format: AudioStreamBasicDescription, ring: AudioRingBuffer,
-         level: AtomicLevel, frameCounter: AtomicLevel, maxCallbackFrames: AtomicLevel) {
+    init(deviceID: AudioObjectID,
+         format: AudioStreamBasicDescription,
+         ring: AudioRingBuffer,
+         levelLeft: AtomicLevel,
+         levelRight: AtomicLevel,
+         frameCounter: AtomicCounter,
+         maxCallbackFrames: AtomicCounter) {
         self.deviceID = deviceID
         self.format = format
         self.ring = ring
-        self.level = level
+        self.levelLeft = levelLeft
+        self.levelRight = levelRight
         self.frameCounter = frameCounter
         self.maxCallbackFrames = maxCallbackFrames
         self.isFloat = format.mFormatFlags & kAudioFormatFlagIsFloat != 0
@@ -112,12 +119,15 @@ final class TapCapture: @unchecked Sendable {
         }
 
         ring.write(left: sourceLeft, right: sourceRight, count: frames)
-        frameCounter.store(frameCounter.load() + Float(frames))
-        maxCallbackFrames.storeMaximum(Float(frames))
+        frameCounter.add(Int64(frames))
+        maxCallbackFrames.storeMaximum(Int64(frames))
 
-        var rms: Float = 0
-        vDSP_rmsqv(sourceLeft, 1, &rms, vDSP_Length(frames))
-        level.store(rms)
+        var rmsLeft: Float = 0
+        var rmsRight: Float = 0
+        vDSP_rmsqv(sourceLeft, 1, &rmsLeft, vDSP_Length(frames))
+        vDSP_rmsqv(sourceRight, 1, &rmsRight, vDSP_Length(frames))
+        levelLeft.store(rmsLeft)
+        levelRight.store(rmsRight)
     }
 
     /// Converts any other layout (interleaved float, double, integer) into the

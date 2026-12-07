@@ -328,7 +328,7 @@ final class ProcessorTests: XCTestCase {
         processor.gain = 0.5
         processor.isBypassed = true
         processor.load(ImpulseResponse(name: "delta", sampleRate: 48000, channels: [[1]]))
-        var input = [Float](repeating: 1, count: 32)
+        let input = [Float](repeating: 1, count: 32)
         var output = [Float](repeating: 0, count: 32)
         input.withUnsafeBufferPointer { source in
             output.withUnsafeMutableBufferPointer { destination in
@@ -346,7 +346,7 @@ final class ProcessorTests: XCTestCase {
                                        channels: [[Float](repeating: 0.1, count: 5000)]))
         processor.unload()
         XCTAssertEqual(processor.latency, 0)
-        var input = [Float](repeating: 0.25, count: 16)
+        let input = [Float](repeating: 0.25, count: 16)
         var output = [Float](repeating: 0, count: 16)
         input.withUnsafeBufferPointer { source in
             output.withUnsafeMutableBufferPointer { destination in
@@ -363,6 +363,125 @@ final class ProcessorTests: XCTestCase {
         processor.gainDecibels = -6
         XCTAssertEqual(processor.gain, 0.5011872, accuracy: 1e-4)
         XCTAssertEqual(processor.gainDecibels, -6, accuracy: 1e-3)
+    }
+
+    func testZeroWetIgnoresUninitializedOutputBuffer() {
+        let processor = IRSProcessor(maxBlockSize: 64)
+        processor.wet = 0
+        processor.load(ImpulseResponse(name: "delta", sampleRate: 48000, channels: [[1]]))
+
+        let count = 128
+        let input = [Float](repeating: 0.5, count: count)
+        var outLeft = [Float](repeating: .nan, count: count)
+        var outRight = [Float](repeating: .nan, count: count)
+
+        input.withUnsafeBufferPointer { source in
+            outLeft.withUnsafeMutableBufferPointer { dstL in
+                outRight.withUnsafeMutableBufferPointer { dstR in
+                    processor.process(inputLeft: source.baseAddress!,
+                                      inputRight: source.baseAddress!,
+                                      outputLeft: dstL.baseAddress!,
+                                      outputRight: dstR.baseAddress!,
+                                      frameCount: count)
+                }
+            }
+        }
+        XCTAssertTrue(outLeft.allSatisfy { $0.isFinite }, "wet=0 leaked NaN into left output")
+        XCTAssertTrue(outRight.allSatisfy { $0.isFinite }, "wet=0 leaked NaN into right output")
+        XCTAssertEqual(outLeft[count - 1], 0.5, accuracy: 1e-5)
+    }
+
+    func testMidStreamGainChangeIsSmoothed() {
+        let processor = IRSProcessor(maxBlockSize: 64)
+        processor.gain = 1.0
+        processor.isBypassed = true
+
+        let count = 64
+        let input = [Float](repeating: 1.0, count: count)
+        var outLeft = [Float](repeating: 0, count: count)
+        var outRight = [Float](repeating: 0, count: count)
+
+        func runBlock() {
+            input.withUnsafeBufferPointer { source in
+                outLeft.withUnsafeMutableBufferPointer { dstL in
+                    outRight.withUnsafeMutableBufferPointer { dstR in
+                        processor.process(inputLeft: source.baseAddress!,
+                                          inputRight: source.baseAddress!,
+                                          outputLeft: dstL.baseAddress!,
+                                          outputRight: dstR.baseAddress!,
+                                          frameCount: count)
+                    }
+                }
+            }
+        }
+
+        // First block establishes steady state at 1.0.
+        runBlock()
+        XCTAssertEqual(outLeft[0], 1.0, accuracy: 1e-5)
+
+        // Step gain abruptly to 0.0; first sample should ramp rather than snap instantaneously.
+        processor.gain = 0.0
+        runBlock()
+        XCTAssertGreaterThan(outLeft[0], 0.9, "gain should smooth rather than click instantaneously")
+        XCTAssertLessThan(outLeft[count - 1], outLeft[0], "gain should trend toward target")
+    }
+
+    func testHotSwapBetweenBlockSizesStaysSafe() {
+        let processor = IRSProcessor(maxBlockSize: 1024)
+        let longIR = ImpulseResponse(name: "long", sampleRate: 48000,
+                                     channels: [[Float](repeating: 0.01, count: 96_000)])
+        let shortIR = ImpulseResponse(name: "short", sampleRate: 48000, channels: [[1]])
+
+        let input = [Float](repeating: 0.25, count: 512)
+        var outLeft = [Float](repeating: 0, count: 512)
+        var outRight = [Float](repeating: 0, count: 512)
+
+        func runBlock() {
+            input.withUnsafeBufferPointer { source in
+                outLeft.withUnsafeMutableBufferPointer { dstL in
+                    outRight.withUnsafeMutableBufferPointer { dstR in
+                        processor.process(inputLeft: source.baseAddress!,
+                                          inputRight: source.baseAddress!,
+                                          outputLeft: dstL.baseAddress!,
+                                          outputRight: dstR.baseAddress!,
+                                          frameCount: 512)
+                    }
+                }
+            }
+        }
+
+        processor.load(longIR)
+        XCTAssertEqual(processor.latency, 1024)
+        runBlock()
+
+        // Hot-swap down to a 256-sample block IR without calling reset().
+        processor.load(shortIR)
+        XCTAssertEqual(processor.latency, 256)
+        runBlock()
+        XCTAssertTrue(outLeft.allSatisfy { $0.isFinite })
+        XCTAssertTrue(outRight.allSatisfy { $0.isFinite })
+    }
+
+    func testAmplitudeEnvelopeAndMetadata() throws {
+        let response = IRSynthesis.reverb(name: "Hall", sampleRate: 44100)
+        let envelope = response.amplitudeEnvelope(bins: 64)
+        XCTAssertEqual(envelope.leftPeaks.count, 64)
+        XCTAssertEqual(envelope.rightPeaks.count, 64)
+        XCTAssertTrue(envelope.isStereo)
+        XCTAssertGreaterThan(envelope.leftPeaks.first ?? 0, 0.2)
+        XCTAssertTrue(envelope.leftPeaks.allSatisfy { $0 >= 0 && $0 <= 1.0001 })
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("irs-meta-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("Hall.irs")
+        try IRFile.write(response, to: url)
+
+        let meta = try XCTUnwrap(IRFile.inspectMetadata(url: url))
+        XCTAssertEqual(meta.channelCount, 2)
+        XCTAssertEqual(meta.sampleRate, 44100, accuracy: 0.5)
+        XCTAssertEqual(meta.duration, response.duration, accuracy: 0.01)
     }
 }
 
@@ -434,6 +553,12 @@ final class RingBufferTests: XCTestCase {
         }
         XCTAssertEqual(read, 0)
         XCTAssertEqual(ring.missingFrames.load(), 10)
+    }
+
+    func testAtomicCounterRetainsPrecisionPastFloatLimit() {
+        let counter = AtomicCounter(16_777_216)
+        counter.add(256)
+        XCTAssertEqual(counter.load(), 16_777_472)
     }
 }
 

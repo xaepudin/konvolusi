@@ -1,158 +1,49 @@
-# Impulse responses
+# Impulse Responses
 
-## What an `.irs` file is
+## File Format & Support
 
-An `.irs` file is a plain WAV file with an unusual extension. Konvolusi reads the
-content, so the extension is only a hint.
+An `.irs` file is a standard uncompressed WAV audio file carrying an `.irs` extension. Konvolusi inspects file content rather than relying strictly on the extension.
 
-Supported input formats: `.irs`, `.wav`, `.wave`, `.aif`, `.aiff`, `.caf`,
-`.flac`, `.m4a`. Mono or stereo; other channel counts are truncated to the first
-two channels. Sample rates from 8 kHz upward are accepted and resampled to the
-running output rate. Bit depths 16/24/32-bit integer and 32-bit float are
-supported through AVFoundation. Responses longer than 10 seconds are rejected.
+- **Supported formats:** `.irs`, `.wav`, `.wave`, `.aif`, `.aiff`, `.caf`, `.flac`, `.m4a`
+- **Channels:** Mono or stereo (multi-channel files use the first two channels)
+- **Sample rates:** Any rate from 8 kHz upward (automatically resampled to match the active Core Audio tap)
+- **Maximum duration:** 10 seconds (silent files are rejected)
 
-The library lives inside Konvolusi's Application Support folder. **Add IR…** copies
-one or more chosen files into that library, and **Remove** deletes an added file.
-The 15 built-in responses are always available and cannot be removed.
+Imported files are copied into `~/Library/Application Support/Konvolusi/Impulse Responses/` so the library remains self-contained. Drag and drop files onto the main window or press `⌘I` (**Add IR**). Custom IRs can be deleted via right-click → **Remove from Library** or pressing `⌫`; the 15 built-in responses are always protected (and can be restored anytime from **Settings › Restore Built-in Spaces**).
 
-## The built-in library
+## Built-in Library (15 Synthesized Responses)
 
-Fifteen responses are generated deterministically by
-`Sources/IRSKit/IRSynthesis.swift` and written to
-`~/Library/Application Support/Konvolusi/Impulse Responses/` on first launch.
-They are also checked into `Impulse Responses/` so the repository is useful
-without running the app.
+Generated deterministically by [Sources/IRSKit/IRSynthesis.swift](../Sources/IRSKit/IRSynthesis.swift) on first launch and checked into `Impulse Responses/`:
 
-| Name | Length at 44.1 kHz | Generator | Purpose |
+| Category | Name | Length (44.1 kHz) | Synthesis Model |
 | --- | --- | --- | --- |
-| Identity (control) | 1 tap | delta | Prove the engine is transparent; A/B reference |
-| Speech Lift | 0.16 s | biquad chain | Rumble cut plus consonant-band lift for dialogue |
-| Night Mode | 0.16 s | biquad chain | Equal-loudness bass/treble lift for quiet listening |
-| Warm Desk | 0.24 s | short reverb + low shelf | Barely-there space for headphones |
-| Studio Room | 0.42 s | short reverb | General-purpose small room |
-| Plate | 1.35 s | dense reverb | Bright, no discrete early reflections |
-| Small Room | 0.70 s | short reverb | Everyday room |
-| Car Cabin | 0.22 s | short reverb + comb | Glass flutter and low-end boom |
-| Stairwell | 1.70 s | reverb + flutter echo | Regular echo train off parallel walls |
-| Cassette Tape | 0.12 s | biquad chain + saturation | Head bump and dull top |
-| Old Radio Speaker | 0.18 s | band-pass + resonance | 1930s box, 60 Hz far below 2.6 kHz |
-| Telephone | 0.12 s | band-pass | 300 Hz–3.4 kHz phone line |
-| Large Hall | 2.60 s | reverb | The canonical big reverb |
-| Cathedral | 4.40 s | reverb | Enormous, slow tail |
-| Tin Can | 0.30 s | modal bank | Struck metal shell, inharmonic modes |
+| **Spaces** | Warm Desk | 0.24 s | Short decorrelated reverb + low-end warmth |
+| **Spaces** | Studio Room | 0.42 s | Short decorrelated reverb with sparse early reflections |
+| **Spaces** | Small Room | 0.70 s | Everyday room reverb |
+| **Spaces** | Plate | 1.35 s | Dense, bright reverb with zero discrete early reflections |
+| **Spaces** | Stairwell | 1.70 s | Reverb + alternating-polarity flutter echo train |
+| **Spaces** | Large Hall | 2.60 s | Classic concert hall with progressive high-frequency damping |
+| **Spaces** | Cathedral | 4.40 s | Long, dark reverberant tail with 28 ms pre-delay |
+| **Tone** | Cassette Tape | 0.12 s | RBJ biquad chain (bass head bump + rolled-off top end) |
+| **Tone** | Telephone | 0.12 s | Narrowband 300 Hz – 3.4 kHz biquad filter chain |
+| **Tone** | Old Radio Speaker | 0.18 s | Band-limited vintage tabletop cabinet resonances |
+| **Tone** | Car Cabin | 0.22 s | Short reverb + tight glass comb flutter + low shelf |
+| **Tone** | Tin Can | 0.30 s | Modal bank of 7 damped inharmonic metal resonances |
+| **EQ** | Speech Lift | 0.16 s | High-pass rumble cut + 3 kHz vocal presence lift |
+| **EQ** | Night Mode | 0.16 s | Equal-loudness bass/treble shelf contour |
+| **EQ** | Identity (control) | 1 tap | Unit impulse (flat spectrum A/B reference) |
 
-The generators are:
-
-- **Reverb:** decorrelated stereo noise with an exponential decay, a one-pole
-  low-pass whose cutoff falls as the tail decays, sparse early reflections, and an
-  optional flutter train. Seeds are fixed, so output is reproducible.
-- **Filter chain:** the impulse response of a cascade of RBJ biquads (low shelf,
-  high shelf, peaking, band-pass). This is how "EQ without an EQ" is expressed as
-  a convolver kernel.
-- **Modal:** a bank of damped inharmonic resonances. This makes a struck object
-  rather than a space; `Tin Can` is the demonstration.
-- **Delta:** the identity response.
-
-The `LibraryTests` assert measured character rather than trusting the names:
-Speech Lift really does lift 3 kHz and cut 60 Hz, Night Mode lifts both extremes,
-radio and telephone are band-limited, tape has its head bump, the flutter train
-measurably changes the response, and Tin Can's magnitude response is about three
-times as ragged as any reverberant response.
-
-Synthesised **spaces** are plausible rather than measured. A synthesised short
-room can have a more ragged magnitude response than a real one; if one sounds
-honky, lower the mix or use a measured library. The perceptual curves and the
-physical model are where synthesis genuinely wins.
-
-## Regenerating the library
+Regenerate all 15 files from the command line anytime:
 
 ```sh
 dist/irsconv make-ir --out "Impulse Responses"
-# or, at a different rate:
-dist/irsconv make-ir --out /tmp/irs --rate 48000
 ```
 
-`make-ir` writes all fifteen as 16-bit WAV data with an `.irs` extension. The
-output is deterministic for a given sample rate. The app calls the same generator
-on first launch, at 44.1 kHz.
+## Licensing and Provenance
 
-## Licensing and provenance
+This repository ships **only** impulse responses generated by Konvolusi's own synthesis code:
 
-The repository ships **only** responses generated by Konvolusi's own code:
+- **Source code:** [GPL-3.0-only](../LICENSE)
+- **Generated impulse responses:** [CC0 1.0](../LICENSE-IRS) (public domain)
 
-- Code: GPL-3.0-only, see [../LICENSE](../LICENSE).
-- Generated impulse responses: CC0 1.0 public-domain dedication, see
-  [../LICENSE-IRS](../LICENSE-IRS). You can use them in music, videos, games, and
-  commercial work without attribution.
-
-Third-party impulse response packs are **not** included. Large collections that
-circulate online are usually redistributions of measurements whose original
-licence is unknown or absent; a GitHub repository containing them does not grant a
-licence, and the README of one popular collection explicitly says the files do not
-belong to its author. Many of those files also carry the names of commercial
-products (amplifiers, compressors, tape machines), which makes the provenance
-question harder, not easier.
-
-The rule for contributions is therefore:
-
-> Commit an impulse response only if you can point to a licence or written
-> permission that allows redistribution, and record the source and licence next to
-> the file. If you cannot, keep it out of the repository.
-
-**“Free to download” is not a redistribution licence.** If you received a pack
-from a forum, a mirror, or another repository and it has no `LICENSE`/`README`
-granting redistribution, assume you may use it locally but may not publish it. A
-file named after a commercial amplifier, compressor, or tape machine is also a
-signal to check provenance rather than a sign that it is safe to ship.
-
-The workspace that produced this release contained a 91-file third-party pack
-downloaded from the internet. It had no licence or attribution file, many names
-referred to commercial hardware, and the popular collections that host similar
-files often say the compiler does not own them. Those files are therefore **not**
-tracked by git and are not part of any release. Only the 15 generated responses
-are committed.
-
-The generated library is the safe default. Users can still load any `.irs` file
-locally; Konvolusi does not need the file to be in the repository.
-
-If you add a distributable third-party pack, put it in a clearly named directory
-with a `LICENSE`/`README` describing the origin and terms, add it to the built-in
-list only if the licence permits, and mention it in the main README.
-
-## Third-party `.irs` files
-
-Use **Add IR…** to copy one or more files into Konvolusi's library, then select the
-response in the picker. **Remove** deletes an added response; the built-ins stay.
-Konvolusi does not need root, a virtual audio driver, or any external service.
-
-Hosted impulse response files are often 44.1 kHz or 48 kHz mono WAV data. Konvolusi
-resamples them to the current tap rate, normalizes them by default, and builds the
-FFT partitions on a background queue. Loading a 4.4 s response takes a moment but
-does not interrupt playback.
-
-## Creating your own
-
-Any audio editor that can export a WAV can produce an impulse response. Common
-approaches:
-
-- **Record a real space:** a sine sweep or balloon pop, then deconvolve the sweep
-  to obtain the impulse response.
-- **Capture a device:** run a signal through a guitar cabinet, tape machine, or
-  hardware unit and record the result; use a click or sweep as the input.
-- **Design a filter:** export the impulse response of an EQ curve or a short
-  synthetic reverb from a plugin.
-- **Synthesise:** use `IRSynthesis` as a starting point and add a generator.
-
-Keep the file mono or stereo, trim leading silence, avoid clipping, and keep it
-under 10 seconds. Konvolusi normalizes energy by default, so absolute level is less
-important than a clean, noise-free tail.
-
-## Why only fifteen?
-
-A convolver is most useful with a small, well-chosen set. Fifteen responses cover
-a control, two perceptual compensation curves, everyday spaces, character
-effects, large spaces, and one physical model. Five hundred files mostly produce
-decision fatigue, and the large online packs have the licensing problem above.
-
-If you want a specific measured space, load it locally. The repository deliberately
-stays small and redistributable.
+Third-party impulse response packs are intentionally excluded. Many packs circulating online lack clear redistribution licences or reference commercial hardware trademarks. **“Free to download” is not a redistribution licence.** Load third-party packs locally into Konvolusi's library rather than committing them to the repository unless you can document explicit redistribution rights.

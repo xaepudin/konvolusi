@@ -66,6 +66,96 @@ public struct ImpulseResponse: Sendable {
             channels[index].removeLast(channels[index].count - limit)
         }
     }
+
+    /// Downsampled amplitude envelope suitable for UI waveform visualization.
+    /// Peaks are normalized to 0...1 relative to the overall response peak so
+    /// even quiet tails remain legible.
+    public func amplitudeEnvelope(bins: Int = 128) -> ImpulseEnvelope {
+        let targetBins = max(8, bins)
+        let peakVal = max(peak, 1e-6)
+        let left = Self.extractPeaks(from: channels.first ?? [], bins: targetBins, peak: peakVal)
+        let right: [Float]
+        if channels.count > 1 {
+            right = Self.extractPeaks(from: channels[1], bins: targetBins, peak: peakVal)
+        } else {
+            right = left
+        }
+        return ImpulseEnvelope(
+            leftPeaks: left,
+            rightPeaks: right,
+            duration: duration,
+            sampleRate: sampleRate,
+            channelCount: channelCount,
+            frameCount: frameCount
+        )
+    }
+
+    private static func extractPeaks(from samples: [Float], bins: Int, peak: Float) -> [Float] {
+        guard !samples.isEmpty else { return Array(repeating: 0, count: bins) }
+        var result = [Float](repeating: 0, count: bins)
+        let total = samples.count
+        if total <= bins {
+            for index in 0..<total {
+                let bin = min(bins - 1, Int(Double(index) / Double(max(1, total)) * Double(bins)))
+                result[bin] = max(result[bin], abs(samples[index]) / peak)
+            }
+            return result
+        }
+        for bin in 0..<bins {
+            let start = bin * total / bins
+            let end = max(start + 1, (bin + 1) * total / bins)
+            var maxMag: Float = 0
+            for index in start..<min(end, total) {
+                let mag = abs(samples[index])
+                if mag > maxMag { maxMag = mag }
+            }
+            result[bin] = min(1, maxMag / peak)
+        }
+        return result
+    }
+}
+
+/// Lightweight, Sendable visualization summary of a loaded impulse response.
+public struct ImpulseEnvelope: Sendable, Equatable {
+    public let leftPeaks: [Float]
+    public let rightPeaks: [Float]
+    public let duration: Double
+    public let sampleRate: Double
+    public let channelCount: Int
+    public let frameCount: Int
+
+    public var isStereo: Bool { channelCount > 1 }
+
+    public init(leftPeaks: [Float],
+                rightPeaks: [Float],
+                duration: Double,
+                sampleRate: Double,
+                channelCount: Int,
+                frameCount: Int) {
+        self.leftPeaks = leftPeaks
+        self.rightPeaks = rightPeaks
+        self.duration = duration
+        self.sampleRate = sampleRate
+        self.channelCount = channelCount
+        self.frameCount = frameCount
+    }
+}
+
+/// Fast header-only audio file metadata (no full decode or resampling).
+public struct IRFileMetadata: Sendable, Hashable {
+    public let duration: Double
+    public let sampleRate: Double
+    public let channelCount: Int
+    public let frameCount: Int
+
+    public var isStereo: Bool { channelCount > 1 }
+
+    public init(duration: Double, sampleRate: Double, channelCount: Int, frameCount: Int) {
+        self.duration = duration
+        self.sampleRate = sampleRate
+        self.channelCount = channelCount
+        self.frameCount = frameCount
+    }
 }
 
 // MARK: - Lightweight biquad (used for synthesis and offline analysis)

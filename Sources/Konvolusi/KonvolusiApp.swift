@@ -1,16 +1,15 @@
 import AppKit
-import Combine
 import SwiftUI
 
 extension Notification.Name {
     /// Posted when the app is reopened (Dock click, Spotlight, Finder) with no
     /// visible windows. The menu bar label listens and opens the main window.
-    static let irsVerbOpenMainWindow = Notification.Name("KonvolusiOpenMainWindow")
+    static let konvolusiOpenMainWindow = Notification.Name("KonvolusiOpenMainWindow")
 }
 
-/// The app is a menu bar agent with a Dock icon by default. AppKit's default
-/// "terminate after the last window closes" policy would kill it as soon as the
-/// welcome sheet is dismissed, taking the menu bar item with it, so opt out.
+/// The app is a menu bar agent whenever its windows are closed. Opt out of
+/// AppKit's default last-window termination so closing the window keeps real-time
+/// audio processing alive in the menu bar.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
@@ -18,7 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            NotificationCenter.default.post(name: .irsVerbOpenMainWindow, object: nil)
+            NotificationCenter.default.post(name: .konvolusiOpenMainWindow, object: nil)
         }
         return true
     }
@@ -27,27 +26,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct KonvolusiApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var model: AppModel
-    @AppStorage(PreferenceKey.hasCompletedOnboarding) private var hasCompletedOnboarding = false
+    @State private var model: AppModel
     private let suppressWelcomeAtLaunch = CommandLine.arguments.contains("--show-main")
 
     init() {
-        // `--diagnose` exercises the live audio path and exits; it must run
-        // before the menu bar UI (and the engine it starts) exists.
+        // `--diagnose` exercises the live audio path and exits before any UI exists.
         Diagnostics.runIfRequested()
 
         let model = AppModel()
-        _model = StateObject(wrappedValue: model)
+        _model = State(initialValue: model)
 
-        // Starting the engine during App.init is too early: Core Audio IO
-        // created before the application finishes launching never gets its
-        // callbacks. Wait for the launch notification instead, exactly once.
+        // Core Audio IO created before launch completes never receives callbacks;
+        // defer startup until `didFinishLaunchingNotification` fires once.
         NotificationCenter.default.addObserver(forName: NSApplication.didFinishLaunchingNotification,
-                                              object: nil,
-                                              queue: .main) { _ in
+                                               object: nil,
+                                               queue: .main) { _ in
             guard !launchHandled else { return }
             launchHandled = true
-            // The notification is delivered on the main queue.
             MainActor.assumeIsolated {
                 DockVisibility.apply()
                 model.start()
@@ -69,34 +64,74 @@ struct KonvolusiApp: App {
                            status: model.status,
                            suppressWelcome: suppressWelcomeAtLaunch)
         }
-        .defaultSize(width: 1120, height: 720)
+        .defaultSize(width: 960, height: 640)
+        .windowToolbarStyle(.unified)
         .windowResizability(.contentMinSize)
         .defaultLaunchBehavior(.presented)
         .commands {
-            CommandGroup(replacing: .appSettings) {
-                Button("Settings…") {
-                    UserDefaults.standard.set(MainTab.settings.rawValue, forKey: "MainTab")
-                    NotificationCenter.default.post(name: .irsVerbOpenMainWindow, object: nil)
-                }
-                .keyboardShortcut(",", modifiers: .command)
+            CommandGroup(after: .newItem) {
+                Button("Add Impulse Responses…", action: model.addImpulseResponseFiles)
+                    .keyboardShortcut("i", modifiers: .command)
+                Button("Show Library in Finder", action: model.revealLibraryFolder)
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+                Button("Refresh Library", action: model.refreshLibrary)
+                    .keyboardShortcut("r", modifiers: .command)
             }
+
+            CommandMenu("Audio") {
+                Button(model.isRunning ? "Stop Engine" : "Start Engine", action: model.toggleRunning)
+                    .keyboardShortcut(.return, modifiers: .command)
+
+                Button(model.bypassed ? "Disable Bypass" : "Enable Bypass", action: model.toggleBypass)
+                    .keyboardShortcut("b", modifiers: .command)
+
+                Toggle("Normalize Loudness", isOn: $model.normalize)
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
+
+                Button("Reset Output Gain", action: model.resetGain)
+                    .keyboardShortcut("0", modifiers: .command)
+                    .disabled(abs(model.gainDB) < 0.05)
+
+                Divider()
+
+                Button("Previous Impulse Response", action: model.selectPreviousIR)
+                    .keyboardShortcut("[", modifiers: .command)
+                    .disabled(model.items.count < 2)
+
+                Button("Next Impulse Response", action: model.selectNextIR)
+                    .keyboardShortcut("]", modifiers: .command)
+                    .disabled(model.items.count < 2)
+
+                Divider()
+
+                Button("Engine Diagnostics…") {
+                    NotificationCenter.default.post(name: .konvolusiOpenMainWindow, object: nil)
+                    model.isDiagnosticsPresented = true
+                }
+                .keyboardShortcut("d", modifiers: .command)
+            }
+        }
+
+        Settings {
+            SettingsView(model: model)
         }
     }
 }
 
-/// Isolated so that meter updates cannot invalidate the `MenuBarExtra` scene.
+/// Isolated so high-rate meter ticks never invalidate the `MenuBarExtra` scene.
 private struct MenuBarLabel: View {
-    @ObservedObject var status: StatusStore
+    var status: StatusStore
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Image(nsImage: KonvolusiMark.image(running: status.isRunning, size: KonvolusiMark.menuBarSize))
+        let isActive = status.isRunning && !status.isBypassed
+        Image(nsImage: KonvolusiMark.image(running: isActive, size: KonvolusiMark.menuBarSize))
             .renderingMode(.template)
-            .opacity(status.isRunning ? 1 : 0.65)
+            .opacity(status.isRunning ? (status.isBypassed ? 0.55 : 1.0) : 0.65)
             .accessibilityLabel("Konvolusi")
-            .accessibilityValue(status.isRunning ? "Running" : "Stopped")
-            .accessibilityHint("Opens the Konvolusi controls")
-            .onReceive(NotificationCenter.default.publisher(for: .irsVerbOpenMainWindow)) { _ in
+            .accessibilityValue(status.isRunning ? (status.isBypassed ? "Bypassed" : "Running") : "Stopped")
+            .accessibilityHint("Opens the Konvolusi menu bar controls")
+            .onReceive(NotificationCenter.default.publisher(for: .konvolusiOpenMainWindow)) { _ in
                 openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
             }

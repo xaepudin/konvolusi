@@ -3,8 +3,9 @@ import Synchronization
 
 /// A ready-to-use stereo convolution pair built from one impulse response.
 ///
-/// Instances are immutable, so once built they can be handed to the audio
-/// thread and swapped atomically (`IRSProcessor`).
+/// Instances are immutable after initialization (except for audio-thread
+/// streaming buffers), so once built they can be handed to the audio thread and
+/// swapped atomically (`IRSProcessor`).
 public final class ConvolverPair: @unchecked Sendable {
     public let left: PartitionedConvolver
     public let right: PartitionedConvolver
@@ -39,28 +40,40 @@ public final class ConvolverPair: @unchecked Sendable {
     }
 }
 
-/// Real-time processor: two partitioned convolvers plus dry/wet, output gain and
-/// bypass. Loading a new impulse response is done from a control thread and
-/// published to the audio thread through an atomic pointer swap.
+/// Real-time processor: two partitioned convolvers plus smoothed dry/wet,
+/// output gain, and bypass. Loading a new impulse response is done from a
+/// control thread and published to the audio thread through an atomic pointer
+/// swap.
 public final class IRSProcessor: @unchecked Sendable {
     /// Upper bound on the partition size. The size actually used is chosen per
     /// impulse response (see `preferredBlockSize`), because the cost per sample
     /// scales as impulseResponseLength / blockSize.
     public let maxBlockSize: Int
 
-    private let pairSlot = Atomic<UInt>(0)          // Unmanaged<ConvolverPair> bit pattern
+    private let pairSlot = Atomic<UInt>(0)          // Owned Unmanaged<ConvolverPair> bit pattern
+    private let resetGeneration = Atomic<Int64>(0)  // Incremented on control thread, observed on audio thread
+    private let retireLock = NSLock()
     private var retired: [(pair: ConvolverPair, at: Date)] = []
-    private static let retireLimit = 8
+    private static let retireLimit = 4
     private static let retireAge: TimeInterval = 5
 
     private let wetBits = Atomic<UInt32>(Float(1).bitPattern)
     private let gainBits = Atomic<UInt32>(Float(1).bitPattern)
     private let bypassBits = Atomic<UInt32>(0)
 
-    // Dry signal delay so that dry and wet stay time aligned through the block engine.
+    // Audio-thread-only state (never mutated from control threads while audio runs).
     private var dryLeft: UnsafeMutablePointer<Float>
     private var dryRight: UnsafeMutablePointer<Float>
     private var dryIndex = 0
+    private var lastSeenPairBits: UInt = 0
+    private var lastSeenResetGeneration: Int64 = 0
+    private var hasProcessedAudio = false
+    private var smoothedWet: Float = 1
+    private var smoothedGain: Float = 1
+
+    /// Per-sample one-pole smoothing coefficient (~4 ms time constant at 48 kHz).
+    /// Eliminates zipper noise when dragging sliders without feeling sluggish.
+    private static let smoothCoeff: Float = 0.005
 
     public private(set) var impulseResponseName: String?
     public private(set) var impulseResponseLatency: Int = 0
@@ -82,8 +95,8 @@ public final class IRSProcessor: @unchecked Sendable {
     /// block itself, so they can afford to pay in latency and save CPU; short
     /// coloration responses stay snappy.
     public static func preferredBlockSize(forFrameCount frames: Int,
-                                         sampleRate: Double,
-                                         maximum: Int) -> Int {
+                                          sampleRate: Double,
+                                          maximum: Int) -> Int {
         let seconds = sampleRate > 0 ? Double(frames) / sampleRate : 0
         let preferred: Int
         if seconds <= 0.55 {
@@ -99,8 +112,12 @@ public final class IRSProcessor: @unchecked Sendable {
     deinit {
         dryLeft.deallocate()
         dryRight.deallocate()
-        if let pair = currentPair() {
-            Unmanaged.passUnretained(pair).release()
+        let bits = pairSlot.exchange(0, ordering: .acquiringAndReleasing)
+        if let pointer = UnsafeMutableRawPointer(bitPattern: bits) {
+            _ = Unmanaged<ConvolverPair>.fromOpaque(pointer).takeRetainedValue()
+        }
+        retireLock.withLock {
+            retired.removeAll()
         }
     }
 
@@ -140,51 +157,59 @@ public final class IRSProcessor: @unchecked Sendable {
     }
 
     /// Publishes a new impulse response to the audio thread. Safe to call while
-    /// audio is running; the previous response is kept alive for a few seconds
+    /// audio is running; the previous response is kept alive for several seconds
     /// so any in-flight render callback can finish with it.
     public func load(_ impulseResponse: ImpulseResponse) {
         let blockSize = Self.preferredBlockSize(forFrameCount: impulseResponse.frameCount,
-                                               sampleRate: impulseResponse.sampleRate,
-                                               maximum: maxBlockSize)
+                                                sampleRate: impulseResponse.sampleRate,
+                                                maximum: maxBlockSize)
         let pair = ConvolverPair(impulseResponse: impulseResponse, blockSize: blockSize)
         let newBits = UInt(bitPattern: Unmanaged.passRetained(pair).toOpaque())
         let oldBits = pairSlot.exchange(newBits, ordering: .acquiringAndReleasing)
-        if let pointer = UnsafeMutableRawPointer(bitPattern: oldBits) {
-            let old = Unmanaged<ConvolverPair>.fromOpaque(pointer).takeUnretainedValue()
-            retired.append((old, Date()))
-        }
+        retireOldPair(bits: oldBits)
         impulseResponseName = pair.name
         impulseResponseLatency = pair.latency
-        collectRetired()
-        reset()
     }
 
     public func unload() {
         let oldBits = pairSlot.exchange(0, ordering: .acquiringAndReleasing)
-        if let pointer = UnsafeMutableRawPointer(bitPattern: oldBits) {
-            let old = Unmanaged<ConvolverPair>.fromOpaque(pointer).takeUnretainedValue()
-            retired.append((old, Date()))
-        }
+        retireOldPair(bits: oldBits)
         impulseResponseName = nil
         impulseResponseLatency = 0
-        collectRetired()
     }
 
-    private func collectRetired() {
-        let cutoff = Date().addingTimeInterval(-Self.retireAge)
-        while retired.count > Self.retireLimit, let first = retired.first, first.at < cutoff {
-            retired.removeFirst()
+    private func retireOldPair(bits: UInt) {
+        retireLock.withLock {
+            if let pointer = UnsafeMutableRawPointer(bitPattern: bits) {
+                // Consume the +1 retain from `passRetained` so the retired array
+                // is the sole remaining owner (no leak).
+                let old = Unmanaged<ConvolverPair>.fromOpaque(pointer).takeRetainedValue()
+                retired.append((old, Date()))
+            }
+            let cutoff = Date().addingTimeInterval(-Self.retireAge)
+            while retired.count > Self.retireLimit, let first = retired.first, first.at < cutoff {
+                retired.removeFirst()
+            }
         }
     }
 
+    /// Requests a thread-safe reset of streaming history on the next audio
+    /// callback (no concurrent mutation of audio-thread buffers).
     public func reset() {
-        currentPair()?.reset()
-        dryLeft.update(repeating: 0, count: maxBlockSize)
-        dryRight.update(repeating: 0, count: maxBlockSize)
-        dryIndex = 0
+        resetGeneration.wrappingAdd(1, ordering: .releasing)
     }
 
     // MARK: - Audio thread
+
+    private func resetAudioThreadState(pair: ConvolverPair?, resetConvolver: Bool) {
+        if resetConvolver {
+            pair?.reset()
+        }
+        dryLeft.update(repeating: 0, count: maxBlockSize)
+        dryRight.update(repeating: 0, count: maxBlockSize)
+        dryIndex = 0
+        hasProcessedAudio = false
+    }
 
     /// Processes `frameCount` frames. When no impulse response is loaded this is
     /// a gapless, latency-free pass-through (times gain).
@@ -193,20 +218,62 @@ public final class IRSProcessor: @unchecked Sendable {
                         outputLeft: UnsafeMutablePointer<Float>,
                         outputRight: UnsafeMutablePointer<Float>,
                         frameCount: Int) {
-        let pair = currentPair()
-        let wetAmount = Float(bitPattern: wetBits.load(ordering: .relaxed))
-        let gain = Float(bitPattern: gainBits.load(ordering: .relaxed))
+        guard frameCount > 0 else { return }
+
+        let pairBits = pairSlot.load(ordering: .acquiring)
+        let pair: ConvolverPair? = UnsafeMutableRawPointer(bitPattern: pairBits).map {
+            Unmanaged<ConvolverPair>.fromOpaque($0).takeUnretainedValue()
+        }
+        let gen = resetGeneration.load(ordering: .acquiring)
+
+        // Apply any pending reset or pair swap safely on the audio thread.
+        if gen != lastSeenResetGeneration {
+            lastSeenResetGeneration = gen
+            lastSeenPairBits = pairBits
+            resetAudioThreadState(pair: pair, resetConvolver: true)
+        } else if pairBits != lastSeenPairBits {
+            lastSeenPairBits = pairBits
+            // Newly constructed pairs are already cleanly reset; only flush the
+            // dry delay line so the new block latency aligns cleanly.
+            dryLeft.update(repeating: 0, count: maxBlockSize)
+            dryRight.update(repeating: 0, count: maxBlockSize)
+            dryIndex = 0
+        }
+
+        let targetWet = Float(bitPattern: wetBits.load(ordering: .relaxed))
+        let targetGain = Float(bitPattern: gainBits.load(ordering: .relaxed))
         let bypassed = bypassBits.load(ordering: .relaxed) != 0
 
+        if !hasProcessedAudio {
+            smoothedWet = targetWet
+            smoothedGain = targetGain
+            hasProcessedAudio = true
+        }
+
+        let coeff = Self.smoothCoeff
+
         guard let pair, !bypassed else {
-            for frame in 0..<frameCount {
-                outputLeft[frame] = inputLeft[frame] * gain
-                outputRight[frame] = inputRight[frame] * gain
+            var g = smoothedGain
+            if abs(g - targetGain) < 1e-6 {
+                g = targetGain
+                for frame in 0..<frameCount {
+                    outputLeft[frame] = inputLeft[frame] * g
+                    outputRight[frame] = inputRight[frame] * g
+                }
+            } else {
+                for frame in 0..<frameCount {
+                    g += coeff * (targetGain - g)
+                    outputLeft[frame] = inputLeft[frame] * g
+                    outputRight[frame] = inputRight[frame] * g
+                }
             }
+            smoothedGain = g
+            smoothedWet = targetWet
             return
         }
 
-        if wetAmount > 0 {
+        let needWet = targetWet > 0 || smoothedWet > 1e-5
+        if needWet {
             pair.process(inputLeft: inputLeft, inputRight: inputRight,
                          outputLeft: outputLeft, outputRight: outputRight,
                          frameCount: frameCount)
@@ -214,24 +281,60 @@ public final class IRSProcessor: @unchecked Sendable {
 
         // The dry signal always runs through a delay line matching the block
         // engine's own delay, so sweeping wet/dry never shifts in time.
-        let dryAmount = max(0, 1 - wetAmount)
-        let delayLength = pair.latency
-        for frame in 0..<frameCount {
-            let delayedLeft = dryLeft[dryIndex]
-            let delayedRight = dryRight[dryIndex]
-            dryLeft[dryIndex] = inputLeft[frame]
-            dryRight[dryIndex] = inputRight[frame]
-            dryIndex += 1
-            if dryIndex >= delayLength { dryIndex = 0 }
+        let delayLength = max(1, min(pair.latency, maxBlockSize))
+        if dryIndex >= delayLength { dryIndex = 0 }
 
-            if dryAmount > 0 {
-                outputLeft[frame] = (outputLeft[frame] * wetAmount + delayedLeft * dryAmount) * gain
-                outputRight[frame] = (outputRight[frame] * wetAmount + delayedRight * dryAmount) * gain
-            } else {
-                outputLeft[frame] *= gain
-                outputRight[frame] *= gain
+        var w = smoothedWet
+        var g = smoothedGain
+        let isSteady = abs(w - targetWet) < 1e-6 && abs(g - targetGain) < 1e-6
+
+        if isSteady {
+            w = targetWet
+            g = targetGain
+            let dryAmount = max(0, 1 - w)
+            for frame in 0..<frameCount {
+                let delayedLeft = dryLeft[dryIndex]
+                let delayedRight = dryRight[dryIndex]
+                dryLeft[dryIndex] = inputLeft[frame]
+                dryRight[dryIndex] = inputRight[frame]
+                dryIndex += 1
+                if dryIndex >= delayLength { dryIndex = 0 }
+
+                if !needWet {
+                    outputLeft[frame] = delayedLeft * g
+                    outputRight[frame] = delayedRight * g
+                } else if dryAmount > 0 {
+                    outputLeft[frame] = (outputLeft[frame] * w + delayedLeft * dryAmount) * g
+                    outputRight[frame] = (outputRight[frame] * w + delayedRight * dryAmount) * g
+                } else {
+                    outputLeft[frame] *= g
+                    outputRight[frame] *= g
+                }
+            }
+        } else {
+            for frame in 0..<frameCount {
+                w += coeff * (targetWet - w)
+                g += coeff * (targetGain - g)
+                let dryAmount = max(0, 1 - w)
+                let delayedLeft = dryLeft[dryIndex]
+                let delayedRight = dryRight[dryIndex]
+                dryLeft[dryIndex] = inputLeft[frame]
+                dryRight[dryIndex] = inputRight[frame]
+                dryIndex += 1
+                if dryIndex >= delayLength { dryIndex = 0 }
+
+                if !needWet {
+                    outputLeft[frame] = delayedLeft * g
+                    outputRight[frame] = delayedRight * g
+                } else {
+                    outputLeft[frame] = (outputLeft[frame] * w + delayedLeft * dryAmount) * g
+                    outputRight[frame] = (outputRight[frame] * w + delayedRight * dryAmount) * g
+                }
             }
         }
+
+        smoothedWet = w
+        smoothedGain = g
     }
 }
 
